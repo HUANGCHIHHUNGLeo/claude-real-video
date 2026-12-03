@@ -6,12 +6,12 @@
     "url": "https://github.com/HUANGCHIHHUNGLeo/claude-real-video",
     "source": "github"
   },
-  "version": "0.10.5",
+  "version": "0.10.8",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "claude-real-video",
-      "version": "0.10.5",
+      "version": "0.10.8",
       "transport": {
         "type": "stdio"
       }

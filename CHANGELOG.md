@@ -1,3 +1,16 @@
+## 0.10.8 — 2026-12-03
+
+- **Security: `crv-web` only accepts requests from its own page.** The local
+  web UI (`crv-web`, bound to 127.0.0.1) accepted a cross-origin `POST /run`,
+  so any website open in the same browser could make it copy a local file or
+  download a URL into `~/crv-web-out` without further interaction. Requests
+  now have to carry a `Host` of 127.0.0.1/localhost on crv-web's own port, an
+  `Origin` (when sent) of that same page, and a per-run token that only the
+  served page receives; `/status` and `/open` need the token too, and the page
+  refuses to be framed by other sites. Reported privately by Zongrui Peng
+  (WingTecher Lab, Tsinghua University). Only `crv-web` was affected; the
+  `crv` CLI and the MCP server never listened on the network this way.
+
 ## 0.10.7 — 2026-09-26
 
 - **A caption 429 no longer fails the whole download** (#29, by @Kikobazz123).
