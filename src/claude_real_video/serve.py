@@ -1,9 +1,11 @@
 """crv web — local web UI: paste a video URL (YouTube, Instagram, ...) or a file
 path, run the analysis, open the result viewer. Stdlib only, runs 100% locally.
 UI ships in Traditional Chinese, Simplified Chinese and English (toggle, persisted)."""
+import hmac
 import http.server
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,13 @@ import time
 import webbrowser
 
 JOBS: dict = {}  # id -> {state, log, out_dir, err}
+# Security (report by Zongrui Peng, WingTecher Lab, Tsinghua University, 2026-11-30): a page on another origin
+# could POST /run and make this server copy local files or download URLs. Every request now has to come from
+# this server's own page: the Host header must be 127.0.0.1/localhost on our port (blocks DNS rebinding), a
+# present Origin must be our own, and state-changing or job-reading calls must carry the per-run token that only
+# our page knows (a custom header, so a cross-origin page cannot send it without a CORS preflight we never allow).
+TOKEN = secrets.token_urlsafe(32)
+PORT = 0
 
 PAGE = """<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
@@ -64,6 +73,7 @@ PAGE = """<!doctype html>
 <div id="done"><button id="openv"></button></div>
 <p style="margin-top:28px;font-size:12px;opacity:.55;text-align:center">Built in public by <a href="https://x.com/LeoAidoAI" target="_blank" style="color:inherit">@LeoAidoAI</a></p>
 <script>
+const TOKEN='__CRV_TOKEN__';
 const I18N = {
   zh_tw: { title:"crv 網頁版",
     sub:"貼上 YouTube / Instagram Reels 連結或本機影片路徑，AI 就能真的看懂這支影片。全程在你的電腦上跑，不上傳任何東西。",
@@ -116,20 +126,20 @@ f.addEventListener('submit', async e=>{
   log.style.display='block'; log.textContent=T.starting;
   const opts={adaptive:adaptive.checked, text_anchors:text_anchors.checked,
               grid:grid.checked, transcribe:transcribe.checked};
-  const r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},
+  const r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json','X-CRV-Token':TOKEN},
               body:JSON.stringify({src, opts})});
   jid=(await r.json()).id;
   timer=setInterval(poll, 1200);
 });
 async function poll(){
-  const s=await (await fetch('/status?id='+jid)).json();
+  const s=await (await fetch('/status?id='+jid,{headers:{'X-CRV-Token':TOKEN}})).json();
   log.textContent=s.log||'...'; log.scrollTop=log.scrollHeight;
   if(s.state==='done'){ clearInterval(timer); go.disabled=false; go.textContent=T.go;
     done.style.display='block'; }
   if(s.state==='error'){ clearInterval(timer); go.disabled=false; go.textContent=T.go;
     log.textContent+='\\n\\n'+T.failed+': '+(s.err||''); }
 }
-document.getElementById('openv').addEventListener('click', ()=>fetch('/open?id='+jid));
+document.getElementById('openv').addEventListener('click', ()=>fetch('/open?id='+jid,{headers:{'X-CRV-Token':TOKEN}}));
 </script></body></html>"""
 
 
@@ -169,9 +179,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _from_our_page(self, need_token: bool) -> bool:
+        hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        if self.headers.get("Host", "") not in hosts:
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in {f"http://{h}" for h in hosts}:
+            return False
+        if need_token:
+            return hmac.compare_digest(self.headers.get("X-CRV-Token", ""), TOKEN)
+        return True
+
     def do_GET(self):
+        if not self._from_our_page(need_token=self.path != "/"):
+            return self.send_error(403)
         if self.path == "/":
-            body = PAGE.encode()
+            body = PAGE.replace("__CRV_TOKEN__", TOKEN).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -199,6 +222,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/run":
             return self.send_error(404)
+        if not self._from_our_page(need_token=True) or \
+                not self.headers.get("Content-Type", "").startswith("application/json"):
+            return self.send_error(403)
         n = int(self.headers.get("Content-Length", 0))
         data = json.loads(self.rfile.read(n) or b"{}")
         src = (data.get("src") or "").strip()
@@ -216,6 +242,8 @@ def main() -> None:
     port = 8642
     if len(sys.argv) > 2 and sys.argv[1] == "--port":
         port = int(sys.argv[2])
+    global PORT
+    PORT = port
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Handler)
     url = f"http://127.0.0.1:{port}/"
     print(f"crv Web: {url}  (Ctrl+C to stop)")
