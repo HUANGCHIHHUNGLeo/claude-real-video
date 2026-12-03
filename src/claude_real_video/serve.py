@@ -197,6 +197,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = PAGE.replace("__CRV_TOKEN__", TOKEN).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            # no framing by other sites (clickjacking the real form), review M1
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -243,8 +246,8 @@ def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] == "--port":
         port = int(sys.argv[2])
     global PORT
-    PORT = port
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+    port = PORT = srv.server_port  # the real port (--port 0 picks one), review M3
     url = f"http://127.0.0.1:{port}/"
     print(f"crv Web: {url}  (Ctrl+C to stop)")
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
