@@ -24,11 +24,14 @@ dependencies = [
 
 [project.optional-dependencies]
 whisper = ["openai-whisper>=20240930"]
-fast = ["faster-whisper>=1.1.0"]
+# av<19: PyAV 19.0 (2026-09-29) removed open(metadata_errors=...), which faster-whisper's
+# decode_audio still passes, so a fresh install transcribed nothing ("open() got an unexpected
+# keyword argument"). 15.1, 16.0.1, 17.1 and 18.1 still accept it (tested 2026-10-24).
+fast = ["faster-whisper>=1.1.0", "av<19"]
 # faster-whisper is not the engine here — it supplies the Silero VAD that
 # pre-gates mlx-whisper (which has no VAD of its own) against hallucinated captions.
 # 1.2.0 is the floor: SpeechTimestampsMap.get_original_time gained is_end there.
-mlx = ["mlx-whisper>=0.4", "faster-whisper>=1.2.0"]
+mlx = ["mlx-whisper>=0.4", "faster-whisper>=1.2.0", "av<19"]
 speakers = ["sherpa-onnx>=1.13.4", "numpy>=1.24"]
 mcp = ["mcp>=1.2"]
 
