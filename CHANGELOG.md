@@ -1,4 +1,4 @@
-## 0.10.8 — 2026-12-03
+## 0.10.8 — 2026-12-04
 
 - **Security: `crv-web` only accepts requests from its own page.** The local
   web UI (`crv-web`, bound to 127.0.0.1) accepted a cross-origin `POST /run`,
@@ -7,9 +7,28 @@
   now have to carry a `Host` of 127.0.0.1/localhost on crv-web's own port, an
   `Origin` (when sent) of that same page, and a per-run token that only the
   served page receives; `/status` and `/open` need the token too, and the page
-  refuses to be framed by other sites. Reported privately by Zongrui Peng
-  (WingTecher Lab, Tsinghua University). Only `crv-web` was affected; the
-  `crv` CLI and the MCP server never listened on the network this way.
+  refuses to be framed by other sites. Reported privately by an external
+  security researcher. Only `crv-web` was affected; the `crv` CLI and the MCP
+  server never listened on the network this way. If you use `crv-web`, upgrade.
+- **`--adaptive` works on long videos again** (#32, reported by @eliappelbaum).
+  It used to hand ffmpeg one select filter with an `eq(n,…)` term for every
+  picked frame; ffmpeg refuses a flat chain of about 100 terms ("Error while
+  parsing expression" / "Cannot allocate memory", exit 244 on ffmpeg 9.0.2),
+  so a 10-minute clip failed outright. Picks are now nested in small
+  parenthesised groups, and very long pick lists are split across several
+  ffmpeg passes, each stopping after its last frame. `--text-anchors` built the
+  same chain and failed once a video had about 100 caption anchors; it uses the
+  same grouping now. The reporter's command on a synthetic 10-minute 720p clip
+  now extracts 600 frames in 52 s. New regression tests generate a 10-minute
+  clip with ffmpeg and check both paths, plus that split passes give the
+  same frames and timestamps as a single pass.
+- **Fresh `[fast]` and `[mlx]` installs transcribe again** (#31). PyAV 19.0
+  (2026-09-29) removed the `metadata_errors` argument of `av.open()`, which
+  faster-whisper's audio decoder still passes, so a new install resolved PyAV
+  19 and wrote no transcript ("open() got an unexpected keyword argument
+  'metadata_errors'"). Both extras now require `av<19`; PyAV 15.1, 16.0.1, 17.1
+  and 18.1 all still accept the argument. `[whisper]` (openai-whisper) was
+  never affected.
 
 ## 0.10.7 — 2026-09-26
 
