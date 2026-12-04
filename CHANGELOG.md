@@ -7,8 +7,8 @@
   now have to carry a `Host` of 127.0.0.1/localhost on crv-web's own port, an
   `Origin` (when sent) of that same page, and a per-run token that only the
   served page receives; `/status` and `/open` need the token too, and the page
-  refuses to be framed by other sites. Reported privately by an external
-  security researcher. Only `crv-web` was affected; the `crv` CLI and the MCP
+  refuses to be framed by other sites. Reported privately by Zongrui Peng,
+  WingTecher Lab of Tsinghua University. Only `crv-web` was affected; the `crv` CLI and the MCP
   server never listened on the network this way. If you use `crv-web`, upgrade.
 - **`--adaptive` works on long videos again** (#32, reported by @eliappelbaum).
   It used to hand ffmpeg one select filter with an `eq(n,…)` term for every
