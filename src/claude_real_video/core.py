@@ -457,6 +457,25 @@ def _window_args(start: float | None, end: float | None) -> tuple[list[str], lis
     return pre, post
 
 
+# ffmpeg refuses a flat select chain of ~100+ terms ("Error while parsing
+# expression" / "Cannot allocate memory", exit 244 on ffmpeg 9.0.2 — issue #32),
+# and --adaptive or --text-anchors on a long clip easily picks hundreds of
+# frames. Parenthesised groups keep each chain short, and splitting very long
+# picks across ffmpeg runs keeps the command line well under Windows' limit.
+_SELECT_GROUP = 32
+_SELECT_FRAMES_PER_PASS = 1000
+
+
+def _select_frames_expr(frames: list[int]) -> str:
+    """eq(n,…) for every frame number, nested in parenthesised groups of at most
+    _SELECT_GROUP terms, so no chain ffmpeg parses is longer than that."""
+    terms = [f"eq(n,{n})" for n in frames]
+    while len(terms) > _SELECT_GROUP:
+        terms = ["(" + "+".join(terms[i:i + _SELECT_GROUP]) + ")"
+                 for i in range(0, len(terms), _SELECT_GROUP)]
+    return "+".join(terms)
+
+
 def extract_frames(video: str, frames_dir: str, scene: float, fps_floor: float,
                    anchors: list[int] | None = None,
                    start: float | None = None, end: float | None = None,
@@ -472,7 +491,7 @@ def extract_frames(video: str, frames_dir: str, scene: float, fps_floor: float,
     every_n = max(1, round(_fps(video) * fps_floor))
     sel = f"gt(scene,{scene})+not(mod(n,{every_n}))"
     if anchors:
-        sel += "+" + "+".join(f"eq(n,{n})" for n in anchors)
+        sel += "+" + _select_frames_expr(sorted(set(anchors)))
     # showinfo sits after select: its log lines are exactly the emitted frames,
     # in order — that log is the only place the source PTS survives (issue #7).
     pre, post = _window_args(start, end)
@@ -565,16 +584,25 @@ def extract_frames_adaptive(video: str, frames_dir: str, fps_floor: float,
     if anchors:
         picked = sorted(set(picked) | set(anchors))
     os.makedirs(frames_dir, exist_ok=True)
-    expr = "+".join(f"eq(n,{n})" for n in picked)
+    picked = sorted(set(picked))
     pre, post = _window_args(start, end)
-    r = _run(["ffmpeg", *pre, "-i", video,
-              "-vf", f"select='{expr}',showinfo,scale={frame_width}:-1",
-              *post,
-              _vfr_flag(), "vfr", os.path.join(frames_dir, "raw_%05d.jpg"),
-              "-hide_banner", "-loglevel", "info"])
-    count = len(glob.glob(os.path.join(frames_dir, "raw_*.jpg")))
-    _raise_if_ffmpeg_failed(r, count)  # issue #15
-    times = _shift_times(_parse_showinfo_times(r.stderr), start)
+    count, raw_times = 0, []
+    # Issue #32: one pass per _SELECT_FRAMES_PER_PASS picks. Each pass stops
+    # right after its last pick (-frames:v) and numbers its files after the
+    # previous pass, so raw_%05d.jpg stays one chronological sequence.
+    for i in range(0, len(picked), _SELECT_FRAMES_PER_PASS):
+        batch = picked[i:i + _SELECT_FRAMES_PER_PASS]
+        r = _run(["ffmpeg", *pre, "-i", video,
+                  "-vf", f"select='{_select_frames_expr(batch)}',showinfo,scale={frame_width}:-1",
+                  *post, "-frames:v", str(len(batch)),
+                  _vfr_flag(), "vfr", "-start_number", str(count + 1),
+                  os.path.join(frames_dir, "raw_%05d.jpg"),
+                  "-hide_banner", "-loglevel", "info"])
+        made = len(glob.glob(os.path.join(frames_dir, "raw_*.jpg"))) - count
+        _raise_if_ffmpeg_failed(r, made)  # issue #15
+        count += made
+        raw_times += _parse_showinfo_times(r.stderr)
+    times = _shift_times(raw_times, start)
     return count, (times if len(times) == count else [])
 
 
