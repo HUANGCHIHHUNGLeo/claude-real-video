@@ -1,11 +1,62 @@
 """Command-line interface for claude-real-video."""
 import argparse
+import json
 import os
 import sys
 import time
 from pathlib import Path
 
 from .core import process
+
+
+def _read_cli(command: str, argv: list[str]) -> None:
+    from . import core, reread
+
+    ap = argparse.ArgumentParser(
+        prog=f"crv {command}",
+        description="Revisit up to 30 seconds of a local video or cached URL.",
+    )
+    ap.add_argument("source", help="Local file or previously watched URL")
+    ap.add_argument("--from", dest="start", required=True, metavar="TIMECODE",
+                    help="Inclusive source time (seconds, M:SS or H:MM:SS)")
+    ap.add_argument("--to", dest="end", required=True, metavar="TIMECODE",
+                    help="Exclusive source time")
+    ap.add_argument("-o", "--out", type=Path, default=Path(f"crv-{command}"),
+                    help=f"Empty output directory (default: ./crv-{command})")
+    if command == "read":
+        ap.add_argument("--fps", type=float, default=2, help="Samples per second (default 2, max 30)")
+        ap.add_argument("--max-frames", type=int, default=12, help="Frame limit (default 12, max 24)")
+        ap.add_argument("--width", "--frame-width", type=int, default=640,
+                        help="Frame width in pixels (16-1280, default 640)")
+        ap.add_argument("--crop", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                        help="Crop in source pixels before scaling")
+        ap.add_argument("--audio", action="store_true", help="Also write audio.wav")
+    args = ap.parse_args(argv)
+    try:
+        start, end = core.parse_timecode(args.start), core.parse_timecode(args.end)
+        if start is None or end is None:
+            ap.error("--from and --to must both supply a timecode")
+        if args.out.exists() and any(args.out.iterdir()):
+            ap.error(f"{args.out} is not empty. Choose a fresh folder with -o.")
+        options = (dict(fps=args.fps, max_frames=args.max_frames, width=args.width,
+                        crop=args.crop, audio=args.audio)
+                   if command == "read" else dict(audio_only=True))
+        clip = reread.read(args.source, start, end, args.out, **options)
+        info = {"source": args.source, "source_start_sec": clip.start, "source_end_sec": clip.end}
+        if clip.frames:
+            info["frames"] = [{"file": path.name, "timestamp_sec": t, "timestamp": core._fmt_ts(t)}
+                              for path, t in clip.frames]
+        if clip.audio:
+            info["audio"] = clip.audio.name
+        metadata = args.out / ("frames.json" if clip.frames else "audio.json")
+        metadata.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+    except (ValueError, OSError, RuntimeError) as e:
+        ap.error(str(e))
+    print(f"Source range [{clip.start}, {clip.end}) seconds → {metadata}")
+    for path, timestamp in clip.frames:
+        print(f"  {timestamp}s  {path}")
+    if clip.audio:
+        print(f"  audio: {clip.audio}")
 
 
 def main() -> None:
@@ -18,8 +69,13 @@ def main() -> None:
         except (AttributeError, ValueError):
             pass
 
+    if len(sys.argv) > 1 and sys.argv[1] in ("read", "listen") and not Path(sys.argv[1]).is_file():
+        return _read_cli(sys.argv[1], sys.argv[2:])
+
     ap = argparse.ArgumentParser(
         prog="claude-real-video",
+        epilog="Revisit a moment with crv read SOURCE --from START --to END [--audio] "
+               "or crv listen SOURCE --from START --to END. See crv read --help.",
         description="Let Claude (or any LLM) actually watch a video: scene-aware, "
                     "deduplicated frames + a transcript, from a URL or a local file.",
     )

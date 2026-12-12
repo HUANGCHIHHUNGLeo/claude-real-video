@@ -191,3 +191,30 @@ def test_old_sdk_audio_fallback(server, movie, monkeypatch):
     saved = next(server._out_dir_for(str(movie)).glob("clip_*.wav"))
     assert str(saved) in result[-1]
     assert saved.read_bytes().startswith(b"RIFF")
+
+
+@pytest.mark.parametrize("command", ["read", "listen"])
+def test_cli_revisit(command, movie, tmp_path, monkeypatch, capsys):
+    import sys
+    from claude_real_video import cli
+    out = tmp_path / command
+    argv = ["crv", command, str(movie), "--from", "0:01.125", "--to", "2.125", "-o", str(out)]
+    if command == "read":
+        argv += ["--audio", "--fps", "4", "--width", "120", "--crop", "10", "20", "80", "80"]
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    assert "[1.125, 2.125)" in capsys.readouterr().out
+    name = "frames.json" if command == "read" else "audio.json"
+    data = json.loads((out / name).read_text(encoding="utf-8"))
+    assert data["source_start_sec"] == 1.125
+    assert data["source_end_sec"] == 2.125
+    assert (out / data["audio"]).is_file()
+    if command == "read":
+        assert [f["timestamp_sec"] for f in data["frames"]] == [1.2, 1.4, 1.7, 1.9]
+        with Image.open(out / "frames" / data["frames"][0]["file"]) as im:
+            assert im.size == (120, 120)
+    else:
+        assert not (out / "frames").exists()
+    with pytest.raises(SystemExit, match="2"):
+        cli.main()
+    assert "not empty" in capsys.readouterr().err
