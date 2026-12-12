@@ -78,7 +78,7 @@ def _frames(video: str, out: Path, start: float, end: float, fps: float,
     # Let select compare times directly. trim alone rounds to the nearest
     # time-base tick, which can include a frame just before start.
     filters = [f"trim=end={end + 1:.6f}",
-               f"select='gte(t,{start})*lt(t,{end})*(isnan(prev_selected_t)+gt({bucket},{previous}))'"]
+               f"select='gte(t+1e-9,{start})*lt(t+1e-9,{end})*(isnan(prev_selected_t)+gt({bucket},{previous}))'"]
     if crop:
         x, y, w, h = crop
         filters.append(f"crop={w}:{h}:{x}:{y}:exact=1")
