@@ -1,5 +1,7 @@
 # claude-real-video
 
+**CRV: the video intelligence engine for AI agents**
+
 [![PyPI](https://img.shields.io/pypi/v/claude-real-video)](https://pypi.org/project/claude-real-video/) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://pypi.org/project/claude-real-video/) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![HN front page](https://img.shields.io/badge/Hacker%20News-front%20page-orange)](https://news.ycombinator.com/item?id=48766005)
 
 [![Can Claude watch a video? Same question to ChatGPT, Gemini and Claude](https://img.youtube.com/vi/QRuh1oByT3M/hqdefault.jpg)](https://youtu.be/QRuh1oByT3M)
@@ -42,22 +44,37 @@ Then paste a video link into your agent and ask about it. (CLI-only use? `crv "<
 
 > **On Codex CLI?** ▶ [36-second demo](https://youtu.be/XLtBXlcBRzE) · [Real Video for Codex](https://capafy.ai/agent/real-video-for-codex/3594524971) is a self-contained build for it. You ask Codex about a video, it runs one command, then reads a `SUMMARY.md` with chapters, a timecoded transcript and **the text that was on screen**, which this free edition leaves out. So it can quote the config block on the slide at 12:40, not only what the speaker said about it, and it answers you in `hh:mm:ss`. Download, frames, transcription and text recognition all run on your machine, and the tool itself needs no API key and no account. Ships with the Codex skill and a `crv-easy doctor` self-check. Python 3.10 to 3.14, macOS or Windows 11 native. One-time $9.90: [get it on Capafy](https://capafy.ai/agent/real-video-for-codex/3594524971) or [buy with card via Lemon Squeezy](https://leoaido.lemonsqueezy.com/buy/cbbead56-5838-43fd-a00c-62b53b0de13e?checkout%5Bcustom%5D%5Bref%5D=github-readme).
 
-Most AI tools don't really *see* a video. Paste a YouTube link into ChatGPT and it
-reads the **transcript**, not the picture. Claude won't take a video file at all.
-Even Gemini, which *can* read video natively, has to send it up to Google and
-samples frames at a **fixed interval** (1 fps by default), so fast cuts slip past.
+## What it does
 
-`claude-real-video` does it differently, and **the processing runs locally**: point it at a URL or a
-file, and it pulls the frames that *actually matter* (every scene change, not a
-fixed quota), throws away the near-duplicates, transcribes the audio, and hands
-you a clean folder any LLM can read. All the processing happens on your own machine — what gets sent anywhere is only the frames/text *you* choose to paste into an LLM afterwards.
+CRV gives an agent a first look at a video, then lets it rewind to verify a
+detail. It extracts scene-aware keyframes, removes near-duplicates and aligns
+them with a timestamped transcript. The agent can then request fresh frames
+from the original video, hear a few seconds of the soundtrack, or do both.
+Processing runs locally. An MCP client may send the returned images, audio
+and text to its model provider.
 
 ```bash
 crv "https://www.youtube.com/watch?v=..."
 # → crv-out/frames/*.jpg  +  frames.json (per-frame timestamps)  +  transcript.txt/.json  +  MANIFEST.txt
 ```
 
-Then drop the frames + `MANIFEST.txt` into Claude / ChatGPT / Gemini and ask away.
+Drop the frames and `MANIFEST.txt` into your model, or connect the
+[MCP server](#mcp-server-claude-desktop--cursor--any-mcp-client) for follow-up reads.
+
+**Revisit a moment.** To check a brief change on screen at 1:12 and hear
+what was said, read the next three seconds at four frames per second.
+
+```bash
+crv read demo.mp4 --from 1:12 --to 1:15 --fps 4 --audio -o detail
+crv listen demo.mp4 --from 1:12 --to 1:15 -o sound
+```
+
+`read` writes JPEGs in `frames/`, their source times in `frames.json` and,
+with `--audio`, an `audio.wav`. Use `--crop X Y WIDTH HEIGHT` to focus on a
+region before resizing with `--width`. `listen` writes only `audio.wav` and
+its source range in `audio.json`. Choose an empty output folder (defaults
+are `crv-read` and `crv-listen`). Both commands accept a local file or a
+previously watched URL whose download is still cached.
 
 **No terminal needed** — run `crv-web` and a local page opens (Traditional Chinese / Simplified Chinese / English): paste a YouTube or Reels link or a file path, click Analyze, open the result viewer. Video analysis and output generation run on your machine — the source video never gets uploaded. (If you then paste the extracted frames or transcript into a cloud LLM, that data goes to that provider.)
 
@@ -263,7 +280,7 @@ crv "https://..." --cookies cookies.txt
 | `--dedup-window` | `4` | compare against the last N kept frames — a shot the model already saw doesn't come back after a cutaway (`1` = consecutive-only) |
 | `--report` | off | keep dropped frames in `./dropped` + write `report.html` visualising every keep/drop decision |
 | `--no-transcribe` | off | skip audio |
-| `--keep-audio` | off | also save the **full soundtrack** (`audio.m4a`) so audio models can *hear* it |
+| `--keep-audio` | off | save `audio.m4a` for the selected window, or the full soundtrack if no window is set |
 | `--viewer` | off | also write `viewer.html` — browse the video, keyframes and transcript in one local page (double-click to open) |
 | `--grid` | off | also tile the kept frames into 3x3 contact sheets (`./grids`) — consecutive frames side by side help the model follow motion and progression |
 | `--why` | – | why you're watching, e.g. `--why "find the pricing strategy"` — written into `MANIFEST.txt` so the model analyses with that lens instead of a generic summary |
@@ -304,11 +321,8 @@ anything is indexed, crv prints one line saying so. Don't want it at all?
 
 ## MCP server (Claude Desktop / Cursor / any MCP client)
 
-crv also ships as an MCP server, so MCP clients can ask for a video to be
-watched directly — same local pipeline, zero cloud. Five tools: `watch_video`,
-`get_frames`, `search_memory` (ask across every watched video), `list_watched`
-(check before re-watching), and `get_transcript` (words only — no frames, so a
-long talk doesn't cost image tokens).
+Connect an MCP client to watch a video, search previous analyses and
+replay a specific moment. The server runs on your machine.
 
 ```bash
 pip install 'claude-real-video[mcp]'
@@ -326,11 +340,32 @@ Claude Desktop — add to `claude_desktop_config.json`:
 { "mcpServers": { "crv": { "command": "crv-mcp" } } }
 ```
 
-Tools: `watch_video(source, max_frames, language, transcribe)` returns the
-timestamped transcript plus the first batch of keyframes as images;
-`get_frames(source, start_index, count)` pages through the rest. Analyses are
-cached under `~/.cache/crv-mcp`, so follow-up questions about the same video
-are instant.
+### MCP tools
+
+| Tool | What it returns |
+| --- | --- |
+| `watch_video(source, max_frames, language, transcribe)` | Timestamped transcript and the first batch of deduplicated keyframes. Downloads URLs and caches the original. |
+| `get_frames(source, start_index, count)` | Another page of already selected keyframes. |
+| `read_video(source, start, end, fps=2, max_frames=12, width=640, crop=None, audio=False)` | Fresh images from the original, each preceded by its source timestamp. Set `audio=True` to hear that same range. |
+| `listen_audio(source, start, end)` | The source range and a WAV clip, without images. |
+| `get_transcript(source, max_chars)` | Transcript text only. |
+| `search_memory(query, limit, kind)` | Matching lines and timestamps across watched videos. |
+| `list_watched()` | Recently watched videos and their analysis locations. |
+
+For example, `read_video("demo.mp4", 72, 75, fps=4, audio=True)` checks the
+same moment as the CLI example. Use source seconds, including the start and
+excluding the end. Read up to **30 seconds** at a time, at more than 0 and
+up to **30 fps**, with **1–24 frames**. When capped, samples span the range.
+Sparse sources may yield fewer frames. Set `crop=[x, y, width, height]` in
+source pixels. The requested width is 16–1280 pixels, with aspect ratio
+preserved and height capped at 1280. The same limits apply to the CLI.
+
+Both tools use local files directly or reuse a cached download. For a URL,
+pass the exact string used with `watch_video`. If the download is gone, call
+`watch_video` again. The default MCP cache is `~/.cache/crv-mcp`
+(`CRV_MCP_CACHE` overrides it). Audio travels as mono 24 kHz WAV via
+`AudioContent`. Older SDKs without that type return a local WAV path.
+The client and model must support audio to listen inline.
 
 mcp-name: io.github.HUANGCHIHHUNGLeo/claude-real-video
 
@@ -373,10 +408,11 @@ print(r.frame_count, r.transcript_path)
    local file, or an embedded subtitle track), those are used as the transcript —
    faster and more accurate than re-transcribing. Only when there are no subtitles
    does it fall back to **Whisper** on the audio (skipped cleanly if there's no audio).
-5. **Audio** *(optional, `--keep-audio`)* — save the **full original soundtrack**
-   (`audio.m4a`: music + speech + effects, copied losslessly when possible). The
-   transcript only has the *words*; the audio file lets a model that can listen
-   (Gemini, GPT-4o, …) actually *hear* the music and tone.
+5. **Audio** *(optional, `--keep-audio`)* — save the soundtrack as `audio.m4a`.
+   With `--from` or `--to`, CRV cuts the decoded samples, writes the window
+   as lossless ALAC and records `source_start_sec` and `source_end_sec` in
+   `audio.json` and the range in `MANIFEST.txt`. Without a window, CRV keeps
+   the full track and copies the stream when possible.
 6. **Timestamps** — every kept frame's source-video time survives the whole
    pipeline (extraction → dedup → `--max-frames` thinning → renaming) and is
    written to `frames.json` (`file` / `timestamp_sec` / `timestamp` /
@@ -386,7 +422,7 @@ print(r.frame_count, r.transcript_path)
 7. **Manifest** — `MANIFEST.txt` summarises everything for the model.
 
 So the model can **see** (key frames), **read** (transcript) and — with `--keep-audio` —
-**hear** (full soundtrack) the video. The transcript is plain text any model can read;
+**hear** the soundtrack. The transcript is plain text any model can read;
 the tool **doesn't burn subtitles into the video** — burning is a presentation choice,
 not something needed to make a video AI-readable.
 

@@ -1,3 +1,16 @@
+## 2.0.0 (unreleased)
+
+- **Revisit a moment.** MCP `read_video` samples the original video at a chosen
+  rate, crop and width. Each image carries its source timestamp, even when the
+  first analysis skipped that frame. Include the matching audio with `audio=True`
+  or use `listen_audio` for a WAV clip alone. Reads reuse local files and cached
+  downloads. Calling `watch_video` again restores an evicted download.
+- **Replay from the CLI** with `crv read` and `crv listen`. Both accept
+  `--from` and `--to` and write source times alongside the media.
+- **Fixed windowed `--keep-audio`.** The saved `audio.m4a` now contains only
+  the selected samples. Its source range appears in `audio.json` and
+  `MANIFEST.txt`. Without a window the full soundtrack is preserved as before.
+
 ## 0.10.9 — 2026-12-12
 
 - **`--prompt` / `--prompt-file`: a vocabulary hint for Whisper** (#37, contributed
