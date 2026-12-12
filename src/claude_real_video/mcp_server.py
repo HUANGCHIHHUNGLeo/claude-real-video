@@ -15,11 +15,11 @@ Requires the optional dependency group:  pip install 'claude-real-video[mcp]'
 from __future__ import annotations
 
 import base64
-import hashlib
 import io
 import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,11 +36,16 @@ except ImportError:
         )
         sys.exit(1)
 
-from . import core
+try:
+    from mcp.types import AudioContent
+except ImportError:  # older MCP 1.x
+    AudioContent = None
+
+from . import core, reread
 
 # Analyses are cached per source under one root so repeated questions about the
 # same video (or a follow-up get_frames call) never re-download or re-extract.
-CACHE_ROOT = Path(os.environ.get("CRV_MCP_CACHE", "~/.cache/crv-mcp")).expanduser()
+CACHE_ROOT = reread.CACHE_ROOT
 
 # Frame images are resized before being returned inline: MCP responses travel
 # through the model's context window, so full-resolution frames would blow the
@@ -53,7 +58,7 @@ mcp_app = _ServerClass("claude-real-video")
 
 
 def _out_dir_for(source: str) -> Path:
-    return CACHE_ROOT / hashlib.sha1(source.encode("utf-8")).hexdigest()[:16]
+    return reread.cache_dir(source, CACHE_ROOT)
 
 
 def _sorted_frames(frames_dir: Path) -> list[Path]:
@@ -95,7 +100,8 @@ def watch_video(
     """Actually watch a video: download (URL) or read (local path), extract
     scene-aware deduplicated keyframes and a timestamped transcript, all
     locally. Returns the transcript plus the first batch of keyframes as
-    images; use get_frames for more frames from the same video.
+    images. Use get_frames for more keyframes, read_video to revisit any
+    moment in the original, or listen_audio to hear the soundtrack.
 
     Args:
         source: Video URL (YouTube, Instagram, ...) or a local file path.
@@ -107,7 +113,9 @@ def watch_video(
     out_dir = _out_dir_for(source)
     manifest = out_dir / "MANIFEST.txt"
 
-    was_cached = manifest.exists()
+    # A surviving manifest cannot restore an evicted download. Make the
+    # recovery suggested by read_video/listen_audio actually fetch it again.
+    was_cached = manifest.exists() and reread.cached_video(out_dir) is not None
     if was_cached:
         result_note = "cached analysis (already processed earlier)"
     else:
@@ -184,6 +192,60 @@ def get_frames(source: str, start_index: int = 1, count: int = DEFAULT_FRAME_BAT
     ]
     parts.extend(_frame_image(p) for p in batch)
     return parts
+
+
+def _read_parts(source: str, start: float, end: float, **options) -> list:
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = reread.read(source, start, end, Path(tmp), root=CACHE_ROOT, **options)
+            parts = [f"Source range [{clip.start}, {clip.end}) seconds for {source}"]
+            for path, timestamp in clip.frames:
+                parts.extend([f"Source timestamp: {timestamp}s",
+                              Image(data=path.read_bytes(), format="jpeg")])
+            if clip.audio:
+                data = clip.audio.read_bytes()
+                if AudioContent is not None:
+                    parts.append(AudioContent(type="audio", mimeType="audio/wav",
+                                              data=base64.b64encode(data).decode("ascii")))
+                else:
+                    folder = _out_dir_for(source)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    saved = folder / f"clip_{start}_{end}.wav"
+                    saved.write_bytes(data)
+                    parts.append(f"Original audio (mono WAV, SDK lacks AudioContent): {saved}")
+            return parts
+    except (ValueError, OSError, RuntimeError) as e:
+        return [f"Cannot read this range: {e}"]
+
+
+@mcp_app.tool()
+def read_video(source: str, start: float, end: float, fps: float = 2,
+               max_frames: int = 12, width: int = 640, crop: list[int] | None = None,
+               audio: bool = False) -> list:
+    """Re-read the original video, including frames skipped by watch_video.
+    Returns a source timestamp before each image and optionally a WAV clip.
+
+    Args:
+        source: Local path or the exact URL previously passed to watch_video.
+        start: Inclusive source seconds, at least 0.
+        end: Exclusive source seconds, at most 30 seconds after start.
+        fps: Samples per second, greater than 0 and at most 30.
+        max_frames: 1-24. Sampling spans the range even when capped.
+        width: Output width in pixels (16-1280). Height also capped at 1280.
+        crop: Optional [x, y, width, height] in source pixels before scaling.
+        audio: Include the soundtrack of the same range.
+    """
+    return _read_parts(source, start, end, fps=fps, max_frames=max_frames,
+                       width=width, crop=crop, audio=audio)
+
+
+@mcp_app.tool()
+def listen_audio(source: str, start: float, end: float) -> list:
+    """Hear the original soundtrack as mono WAV without extracting images.
+    Use a local path or previously watched URL. Give source seconds from
+    start (inclusive) to end (exclusive), up to 30 seconds per call.
+    """
+    return _read_parts(source, start, end, audio_only=True)
 
 
 @mcp_app.tool()
