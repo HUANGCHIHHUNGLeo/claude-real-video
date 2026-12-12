@@ -1,4 +1,6 @@
-## 2.0.0 (unreleased)
+## 2.0.0 — 2026-12-13
+
+CRV 2.0 repositions the project as the video intelligence engine for AI agents: an agent can now go back to the original video and audio for any moment it needs to verify, locally, with any model.
 
 - **Revisit a moment.** MCP `read_video` samples the original video at a chosen
   rate, crop and width. Each image carries its source timestamp, even when the
