@@ -1,3 +1,14 @@
+## 0.10.9 — 2026-12-12
+
+- **`--prompt` / `--prompt-file`: a vocabulary hint for Whisper** (#37, contributed
+  by Han Liu, @hannnnn-l). Pass the names, jargon and spellings a video is likely
+  to contain (`--prompt "kubectl, etcd, Grafana"`), or a UTF-8 glossary file with
+  one term per line, and the transcript spells them the way you do instead of
+  guessing. It biases spelling; it is not an instruction. On faster-whisper and
+  openai-whisper ≥ 20250625 it applies to the whole clip, on other backends to the
+  first 30 seconds, and it is ignored when the video's own subtitles are used.
+  Cached results from before this change still match an unchanged re-run.
+
 ## 0.10.8 — 2026-12-04
 
 - **Security: `crv-web` only accepts requests from its own page.** The local
