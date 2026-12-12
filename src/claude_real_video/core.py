@@ -371,8 +371,12 @@ def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from
     return dest
 
 
-def _duration(video: str) -> float:
-    r = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+def _duration(video: str, *, audio_stream: bool = False) -> float:
+    # Older M4A muxers round the container duration to milliseconds. The
+    # audio stream's duration uses the sample clock, including the last packet.
+    entries = (["-select_streams", "a:0", "-show_entries", "stream=duration"]
+               if audio_stream else ["-show_entries", "format=duration"])
+    r = _run(["ffprobe", "-v", "error", *entries,
               "-of", "default=nw=1:nk=1", video])
     try:
         return float(r.stdout.strip())
@@ -1685,7 +1689,9 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
         raise ValueError(f"--from {start:.1f}s is at or past the end of the video ({duration:.1f}s)")
     # issue #16: the frame budget must follow the window, not the file — a
     # 15-minute window inside a 47-minute call should get a 15-minute budget.
-    window_dur = (end if end is not None else dur) - (start or 0.0)
+    window_dur = dur
+    if windowed:
+        window_dur = (end if end is not None else duration) - (start or 0.0)
     if start or end is not None:
         print(f"  window: {_hhmmss(start or 0.0)} - "
               f"{_hhmmss(end) if end is not None else 'end'} ({window_dur:.0f}s of {dur:.0f}s)")
@@ -1765,7 +1771,7 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
         audio_path = os.path.join(out_dir, "audio.m4a")
         audio_start = start or 0.0
         extract_audio_window(video, audio_path, audio_start, end)
-        length = _duration(audio_path)
+        length = _duration(audio_path, audio_stream=True)
         if not length:
             raise RuntimeError("No audio samples in the requested window.")
         audio_end = round(audio_start + length, 6)

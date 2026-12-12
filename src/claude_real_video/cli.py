@@ -206,12 +206,10 @@ def main() -> None:
         "export": args.export, "grid": args.grid, "kb": args.kb, "viewer": args.viewer,
         "start": args.start, "end": args.end, "frame_width": args.frame_width,
     }
-    # Only when set: entries indexed before --prompt existed have no "prompt"
-    # key, and an unconditional "prompt": null would turn an unchanged re-run
-    # into a cache miss that then trips the non-empty output-dir refusal.
     if args.keep_audio and (args.start is not None or args.end is not None):
         # Older analyses with the same flags saved the entire soundtrack.
         analysis_params["windowed_audio"] = True
+    # Omit unset options so old, unchanged runs still hit the cache.
     if args.prompt:
         analysis_params["prompt"] = args.prompt
     if not args.overwrite and not os.environ.get("CRV_NO_MEMORY"):

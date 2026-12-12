@@ -115,7 +115,9 @@ def watch_video(
 
     # A surviving manifest cannot restore an evicted download. Make the
     # recovery suggested by read_video/listen_audio actually fetch it again.
-    was_cached = manifest.exists() and reread.cached_video(out_dir) is not None
+    was_cached = manifest.exists()
+    if was_cached and source.startswith(("http://", "https://")):
+        was_cached = reread.cached_video(out_dir) is not None
     if was_cached:
         result_note = "cached analysis (already processed earlier)"
     else:
