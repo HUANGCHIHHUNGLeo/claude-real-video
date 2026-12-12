@@ -371,11 +371,11 @@ def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from
     return dest
 
 
-def _duration(video: str) -> int:
+def _duration(video: str) -> float:
     r = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
               "-of", "default=nw=1:nk=1", video])
     try:
-        return int(float(r.stdout.strip()))
+        return float(r.stdout.strip())
     except (ValueError, AttributeError):
         return 0
 
@@ -1110,6 +1110,31 @@ def _text_anchor_frames(times: list[float], fps: float, min_gap: float = 1.0,
     return picked
 
 
+def _window_input(video: str, start: float) -> list[str]:
+    # Seek with decoder preroll (notably for AAC), keeping source PTS for
+    # the trim filters. Avoid seeking at zero so codec priming is honoured.
+    seek = ["-ss", str(int(start) - 1)] if start >= 2 else []
+    return ["-copyts", "-start_at_zero", *seek, "-i", video]
+
+
+def extract_audio_window(video: str, dst: str, start: float, end: float | None) -> None:
+    """Decode before cutting so a packet boundary never clips the onset.
+    ALAC keeps the exact sample count in audio.m4a. Inline WAV is bounded
+    to one 24 kHz channel for transport through MCP.
+    """
+    trim = f"atrim=start={start:.6f}"
+    if end is not None:
+        trim += f":end={end:.6f}"
+    # Preserve any leading silence when the audio stream starts after video.
+    filters = f"{trim},asetpts=PTS-{start:.6f}/TB,aresample=first_pts=0"
+    codec = (["-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1"]
+             if dst.endswith(".wav") else ["-c:a", "alac"])
+    r = _run(["ffmpeg", "-y", "-v", "error", *_window_input(video, start),
+              "-map", "0:a:0", "-af", filters, *codec, dst])
+    if r.returncode or not os.path.isfile(dst) or not os.path.getsize(dst):
+        raise RuntimeError(f"Could not extract audio for this range. {r.stderr[-500:]}")
+
+
 def extract_full_audio(video: str, out_dir: str) -> str | None:
     """Save the complete original soundtrack (music + speech + effects) so an
     audio-capable model can actually *hear* the video — not just read the words.
@@ -1648,14 +1673,16 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
                 if do_transcribe and src.startswith(("http://", "https://")) else None)
     video = fetch_video(src, out_dir, cookies=cookies, cookies_from_browser=cookies_from_browser,
                         ytdlp_args=ytdlp_args, sub_lang=sub_lang)
-    dur = _duration(video)
+    duration = _duration(video)
+    dur = int(duration)  # preserve whole seconds in Result and the manifest
     start = parse_timecode(start)
     end = parse_timecode(end)
-    if end is not None and dur and end > dur:
-        print(f"  ! --to {end:.1f}s is past the end of the video ({dur:.1f}s) — using the end")
+    windowed = start is not None or end is not None
+    if end is not None and duration and end > duration:
+        print(f"  ! --to {end:.1f}s is past the end of the video ({duration:.1f}s) — using the end")
         end = None
-    if start and dur and start >= dur:
-        raise ValueError(f"--from {start:.1f}s is at or past the end of the video ({dur:.1f}s)")
+    if start and duration and start >= duration:
+        raise ValueError(f"--from {start:.1f}s is at or past the end of the video ({duration:.1f}s)")
     # issue #16: the frame budget must follow the window, not the file — a
     # 15-minute window inside a 47-minute call should get a 15-minute budget.
     window_dur = (end if end is not None else dur) - (start or 0.0)
@@ -1731,9 +1758,20 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
             speakers_note = (f"{n} speaker(s) detected — transcript segments labelled [SPEAKER_XX]"
                              if n else "(none detected — transcript left unlabelled)")
 
-    # Optionally keep the full original soundtrack (music + speech + effects) for
-    # models that can listen to audio directly — the transcript only has the words.
-    audio_path = extract_full_audio(video, out_dir) if keep_audio else None
+    audio_path = None
+    if keep_audio and not windowed:
+        audio_path = extract_full_audio(video, out_dir)
+    elif keep_audio and _has_audio(video):
+        audio_path = os.path.join(out_dir, "audio.m4a")
+        audio_start = start or 0.0
+        extract_audio_window(video, audio_path, audio_start, end)
+        length = _duration(audio_path)
+        if not length:
+            raise RuntimeError("No audio samples in the requested window.")
+        audio_end = round(audio_start + length, 6)
+        with open(os.path.join(out_dir, "audio.json"), "w", encoding="utf-8") as f:
+            json.dump({"file": "audio.m4a", "source_start_sec": audio_start,
+                       "source_end_sec": audio_end}, f, indent=2)
 
     manifest = os.path.join(out_dir, "MANIFEST.txt")
     lines = []
@@ -1766,6 +1804,8 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
                      "(per-frame source-video timestamps — cite visual evidence with these)")
     if keep_audio:
         lines.append(f"audio: {audio_path or '(none — this video has no audio track)'}")
+        if audio_path and windowed:
+            lines.append(f"audio source range: {audio_start}s - {audio_end}s")
     lines.append("(reader: read the transcript below from start to finish BEFORE "
                  "writing your analysis — sampling lines is only for locating "
                  "timestamps, never a substitute for reading. The strongest details "

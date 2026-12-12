@@ -119,7 +119,7 @@ def main() -> None:
                     help="Also save the analysis as a dated markdown note into this "
                          "knowledge-base folder (e.g. your Obsidian vault)")
     ap.add_argument("--keep-audio", action="store_true",
-                    help="Also save the full original soundtrack (music + speech) as audio.m4a, "
+                    help="Save the soundtrack (only the selected window) as audio.m4a, "
                          "for models that can listen to audio (Gemini, GPT-4o, ...)")
     args = ap.parse_args()
     # Compare against None, not truthiness: an empty value (a shell variable
@@ -153,6 +153,9 @@ def main() -> None:
     # Only when set: entries indexed before --prompt existed have no "prompt"
     # key, and an unconditional "prompt": null would turn an unchanged re-run
     # into a cache miss that then trips the non-empty output-dir refusal.
+    if args.keep_audio and (args.start is not None or args.end is not None):
+        # Older analyses with the same flags saved the entire soundtrack.
+        analysis_params["windowed_audio"] = True
     if args.prompt:
         analysis_params["prompt"] = args.prompt
     if not args.overwrite and not os.environ.get("CRV_NO_MEMORY"):
@@ -221,7 +224,7 @@ def main() -> None:
     else:
         print(f"  transcript: {r.transcript_note}")
     if r.audio_path:
-        print(f"  audio:      {r.audio_path}  (full soundtrack — music + speech)")
+        print(f"  audio:      {r.audio_path}  (music + speech)")
     if args.grid:
         from .core import make_grids
         sheets = make_grids(r.frames_dir, r.out_dir)
