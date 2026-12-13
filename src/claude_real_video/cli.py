@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from .core import process
+from .core import process, read_transcript_note
 
 
 def _read_cli(command: str, argv: list[str]) -> None:
@@ -221,10 +221,13 @@ def main() -> None:
             same_params = bool(prev) and prev.get("params") == _json.dumps(
                 analysis_params, sort_keys=True, ensure_ascii=False)
             if prev and same_params and (Path(prev["out_dir"]) / "MANIFEST.txt").exists():
+                note = read_transcript_note(Path(prev["out_dir"]) / "MANIFEST.txt")
                 seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(prev["watched_at"]))
                 print(f"✓ Already watched on {seen} — nothing to re-process.")
                 print(f"  analysis:   {prev['out_dir']}")
                 print(f"  manifest:   {Path(prev['out_dir']) / 'MANIFEST.txt'}")
+                if note:
+                    print(f"  transcript: {note}")
                 print('  ask it:     crv-ask "<what you remember>"   (searches every video you have watched)')
                 print("  redo it:    add --overwrite to watch it again from scratch")
                 return
@@ -273,10 +276,7 @@ def main() -> None:
         print(f"  viewer:     {vp}  (double-click to open)")
     if r.report_path:
         print(f"  report:     {r.report_path}  (open in a browser to tune the threshold)")
-    if r.transcript_path:
-        print(f"  transcript: {r.transcript_path}")
-    else:
-        print(f"  transcript: {r.transcript_note}")
+    print(f"  transcript: {r.transcript_note}")
     if r.audio_path:
         print(f"  audio:      {r.audio_path}  (music + speech)")
     if args.grid:

@@ -344,13 +344,26 @@ Claude Desktop — add to `claude_desktop_config.json`:
 
 | Tool | What it returns |
 | --- | --- |
-| `watch_video(source, max_frames, language, transcribe)` | Timestamped transcript and the first batch of deduplicated keyframes. Downloads URLs and caches the original. |
+| `watch_video(source, max_frames, language, transcribe, prompt=None)` | Timestamped transcript and the first batch of deduplicated keyframes. Downloads URLs and caches the original. |
 | `get_frames(source, start_index, count)` | Another page of already selected keyframes. |
 | `read_video(source, start, end, fps=2, max_frames=12, width=640, crop=None, audio=False)` | Fresh images from the original, each preceded by its source timestamp. Set `audio=True` to hear that same range. |
 | `listen_audio(source, start, end)` | The source range and a WAV clip, without images. |
-| `get_transcript(source, max_chars)` | Transcript text only. |
+| `get_transcript(source, max_chars)` | Saved transcription status and available text, without frames. |
 | `search_memory(query, limit, kind)` | Matching lines and timestamps across watched videos. |
 | `list_watched()` | Recently watched videos and their analysis locations. |
+
+Use `watch_video("demo.mp4", prompt="kubectl, etcd, Grafana")` to help
+Whisper spell names and jargon. Pass the vocabulary as text, just like
+`--prompt`. The hint covers the whole clip on faster-whisper and
+openai-whisper ≥ 20250625 and the first 30 seconds on other backends.
+CRV ignores it when using existing subtitles. Adding, changing or removing
+the hint refreshes the cached analysis for that source.
+
+`watch_video` and `get_transcript` report the same status as the CLI and
+`MANIFEST.txt`. Look for `ok` with the source (`whisper` or `platform subtitles`),
+`no speech detected`, `skipped by user` (`transcribe=False` or `--no-transcribe`),
+or `failed` with a short reason. You can still inspect the frames after a
+transcription failure.
 
 For example, `read_video("demo.mp4", 72, 75, fps=4, audio=True)` checks the
 same moment as the CLI example. Use source seconds, including the start and

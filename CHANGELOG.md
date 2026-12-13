@@ -1,3 +1,11 @@
+## Unreleased
+
+- MCP `watch_video` accepts a `prompt` vocabulary hint for Whisper, just like
+  CLI `--prompt`. Changing the hint refreshes the cached analysis.
+- MCP, the CLI and `MANIFEST.txt` distinguish transcripts from Whisper or
+  platform subtitles, no speech, user-requested skips and transcription
+  failures. Failures include a short reason and leave frames available (#35).
+
 ## 2.0.0 — 2026-12-13
 
 CRV 2.0 repositions the project as the video intelligence engine for AI agents: an agent can now go back to the original video and audio for any moment it needs to verify, locally, with any model.

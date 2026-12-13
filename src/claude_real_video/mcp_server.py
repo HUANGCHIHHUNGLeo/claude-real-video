@@ -15,6 +15,7 @@ Requires the optional dependency group:  pip install 'claude-real-video[mcp]'
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import os
 import re
@@ -96,39 +97,64 @@ def watch_video(
     max_frames: int = DEFAULT_FRAME_BATCH,
     language: str = "auto",
     transcribe: bool = True,
+    prompt: str | None = None,
 ) -> list:
     """Actually watch a video: download (URL) or read (local path), extract
     scene-aware deduplicated keyframes and a timestamped transcript, all
-    locally. Returns the transcript plus the first batch of keyframes as
-    images. Use get_frames for more keyframes, read_video to revisit any
-    moment in the original, or listen_audio to hear the soundtrack.
+    locally. Returns keyframe images and the transcript with its source.
+    If there is no transcript, reports whether no speech was detected,
+    transcription was disabled or it failed, with the reason. Use get_frames
+    for more keyframes, read_video to revisit any moment in the original,
+    or listen_audio to hear the soundtrack.
 
     Args:
         source: Video URL (YouTube, Instagram, ...) or a local file path.
         max_frames: How many keyframes to return inline (1-24, default 12).
         language: Transcript language hint, e.g. "auto", "en", "zh".
         transcribe: Set false to skip audio transcription (frames only).
+        prompt: Whisper vocabulary hint for names, jargon and spellings, e.g.
+            "kubectl, etcd". Applies to the whole clip on faster-whisper and
+            openai-whisper >= 20250625, to the first 30 s on other backends.
+            Ignored when the video's own subtitles are used.
     """
     max_frames = max(1, min(24, max_frames))
     out_dir = _out_dir_for(source)
     manifest = out_dir / "MANIFEST.txt"
+    transcript_path = out_dir / "transcript.txt"
+    # Keep one directory per source for get_transcript, get_frames and replay.
+    # Older, unprompted analyses have no digest. Overwrite clears transcript*.
+    prompt_file = out_dir / "transcript.prompt.sha256"
+    prompt_key = hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else ""
+    cached_key = prompt_file.read_text(encoding="ascii") if prompt_file.exists() else ""
 
+    note = core.read_transcript_note(manifest) if manifest.is_file() else ""
+    skipped = note.startswith("skipped by user")
+    was_cached = bool(note) and cached_key == prompt_key and skipped == (not transcribe)
+    if note.startswith("ok (") and not transcript_path.is_file():
+        was_cached = False
     # A surviving manifest cannot restore an evicted download. Make the
     # recovery suggested by read_video/listen_audio actually fetch it again.
-    was_cached = manifest.exists()
-    if was_cached and source.startswith(("http://", "https://")):
+    remote = source.startswith(("http://", "https://"))
+    if was_cached and remote:
         was_cached = reread.cached_video(out_dir) is not None
     if was_cached:
         result_note = "cached analysis (already processed earlier)"
     else:
+        # Don't erase the only remaining copy if a changed hint needs a refresh.
+        if not remote and not Path(source).is_file() and reread.cached_video(out_dir):
+            raise FileNotFoundError(source)
         out_dir.parent.mkdir(parents=True, exist_ok=True)
         r = core.process(
             source,
             str(out_dir),
             lang=language,
             do_transcribe=transcribe,
+            prompt=prompt,
             overwrite=True,
         )
+        if prompt_key:
+            prompt_file.write_text(prompt_key, encoding="ascii")
+        note = r.transcript_note
         result_note = f"duration {r.duration}s, {r.frame_count} keyframes kept"
 
     # Index outside the cached/fresh split: a video whose indexing failed last
@@ -139,15 +165,16 @@ def watch_video(
         try:
             from . import memory as _memory
             if not was_cached or _memory.lookup(source) is None:
-                _memory.remember(out_dir, source=source, tool="crv",
-                                 params={"language": language, "transcribe": transcribe})
+                params = {"language": language, "transcribe": transcribe}
+                if prompt:
+                    params["prompt"] = prompt
+                _memory.remember(out_dir, source=source, tool="crv", params=params)
         except Exception as e:  # noqa: BLE001
             # Swallowing this silently made the user believe the video was
             # remembered when it was not — say so in the response instead.
             result_note += f" | note: not indexed for search ({e})"
 
     frames = _sorted_frames(out_dir / "frames")
-    transcript_path = out_dir / "transcript.txt"
 
     parts: list = []
     header = [
@@ -156,13 +183,11 @@ def watch_video(
         f"keyframes: {len(frames)} total, showing 1-{min(max_frames, len(frames))} "
         f"(call get_frames with start_index for more)",
         f"output dir: {out_dir}",
+        f"transcript: {note}",
     ]
-    if transcript_path.exists():
+    if note.startswith("ok (") and transcript_path.is_file():
         header.append("--- timestamped transcript ---")
         header.append(_read_capped(transcript_path, TRANSCRIPT_CHAR_CAP))
-    else:
-        header.append("(no transcript: video has no audio, transcription disabled, "
-                      "or whisper is not installed)")
     parts.append("\n".join(header))
     parts.extend(_frame_image(p) for p in frames[:max_frames])
     return parts
@@ -316,10 +341,19 @@ def get_transcript(source: str, max_chars: int = TRANSCRIPT_CHAR_CAP) -> list:
     """
     out_dir = _out_dir_for(source)
     path = out_dir / "transcript.txt"
-    if not path.exists():
-        return [f"No transcript for this source — call watch_video first, or the video has no speech. (looked in {out_dir})"]
+    manifest = out_dir / "MANIFEST.txt"
+    note = core.read_transcript_note(manifest) if manifest.exists() else ""
+    if note and not note.startswith("ok ("):
+        return [f"transcript: {note}"]
+    if not path.is_file():
+        if note:
+            return ["Cached transcript is missing — call watch_video again."]
+        return [f"No transcript for this source — call watch_video first. (looked in {out_dir})"]
     cap = max(1000, min(200_000, int(max_chars)))   # was unbounded upward
-    return [f"transcript for: {source}\n\n" + _read_capped(path, cap)]
+    header = f"transcript for: {source}"
+    if note:
+        header += f"\ntranscript: {note}"
+    return [header + "\n\n" + _read_capped(path, cap)]
 
 
 def main() -> None:

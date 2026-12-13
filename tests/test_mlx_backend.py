@@ -109,8 +109,8 @@ def test_backend_error_falls_through(tmp_path):
 
     _install_fake_mlx(boom)
     from claude_real_video.core import _transcribe_mlx_whisper, GATE_ERROR
-    status, path = _transcribe_mlx_whisper("audio.wav", str(tmp_path), "pl", "turbo")
-    assert status == GATE_ERROR and path is None
+    status, reason = _transcribe_mlx_whisper("audio.wav", str(tmp_path), "pl", "turbo")
+    assert status == GATE_ERROR and "model download failed" in reason
 
 
 def test_vad_pre_gate_blocks_mlx_on_silence(tmp_path, monkeypatch):
@@ -145,8 +145,8 @@ def test_unreadable_audio_is_an_error_not_a_free_pass(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "_vad_speech_audio",
                         lambda wav: core._VadGate(core.VAD_UNREADABLE))
 
-    status, path = core._transcribe_mlx_whisper("audio.wav", str(tmp_path), "en", "turbo")
-    assert status == core.GATE_ERROR and path is None
+    status, reason = core._transcribe_mlx_whisper("audio.wav", str(tmp_path), "en", "turbo")
+    assert status == core.GATE_ERROR and "unreadable" in reason
     assert called == []                                            # mlx never ran
     assert not os.path.exists(os.path.join(str(tmp_path), "transcript.txt"))
 
@@ -164,8 +164,8 @@ def test_missing_faster_whisper_refuses_rather_than_ungated(tmp_path, monkeypatc
 
     monkeypatch.setattr(core, "_vad_speech_audio", _no_faster_whisper)
 
-    status, path = core._transcribe_mlx_whisper("audio.wav", str(tmp_path), "en", "turbo")
-    assert status == core.GATE_ERROR and path is None
+    status, reason = core._transcribe_mlx_whisper("audio.wav", str(tmp_path), "en", "turbo")
+    assert status == core.GATE_ERROR and "No module named" in reason
     assert called == []
 
 
@@ -282,8 +282,8 @@ def test_vad_failure_is_not_a_silence_verdict(tmp_path, monkeypatch):
 
     called = []
     _install_fake_mlx(lambda a, **kw: called.append(a) or {"segments": []})
-    status, path = core._transcribe_mlx_whisper(SPEECH_WAV, str(tmp_path), "en", "turbo")
-    assert status == core.GATE_ERROR and path is None
+    status, reason = core._transcribe_mlx_whisper(SPEECH_WAV, str(tmp_path), "en", "turbo")
+    assert status == core.GATE_ERROR and "onnxruntime session failed" in reason
     assert called == []                                            # mlx never ran
 
 
@@ -296,7 +296,7 @@ def test_mlx_gate_error_falls_through_to_faster_whisper(tmp_path, monkeypatch):
 
     def fake_mlx(wav, out_dir, lang, model):
         order.append("mlx")
-        return core.GATE_ERROR, None
+        return core.GATE_ERROR, "VAD failed"
 
     def fake_fw(wav, out_dir, lang, model):
         order.append("faster-whisper")
@@ -309,14 +309,13 @@ def test_mlx_gate_error_falls_through_to_faster_whisper(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "_transcribe_mlx_whisper", fake_mlx)
     monkeypatch.setattr(core, "_transcribe_faster_whisper", fake_fw)
     # stand in for the ffmpeg audio extraction
-    monkeypatch.setattr(core, "_run", lambda *a, **kw: open(
-        os.path.join(str(tmp_path), "audio.wav"), "w").close())
+    (tmp_path / "audio.wav").touch()
+    monkeypatch.setattr(core, "_run", lambda cmd: subprocess.CompletedProcess(cmd, 0))
 
     path = core._transcribe_impl("video.mp4", str(tmp_path), "en", "turbo")
 
     assert order == ["mlx", "faster-whisper"]
     assert path and open(path, encoding="utf-8").read().strip() == "from the CPU backend"
-    assert core._last_run_no_speech is False
 
 
 def test_every_segment_dropped_is_an_error_not_a_silence_verdict(tmp_path, monkeypatch):
@@ -328,5 +327,5 @@ def test_every_segment_dropped_is_an_error_not_a_silence_verdict(tmp_path, monke
     _install_fake_mlx(lambda a, **kw: {"segments": [
         {"start": 60.0, "end": 65.0, "text": "entirely past the end"}]})
 
-    status, path = core._transcribe_mlx_whisper("audio.wav", str(tmp_path), "en", "turbo")
-    assert status == core.GATE_ERROR and path is None
+    status, reason = core._transcribe_mlx_whisper("audio.wav", str(tmp_path), "en", "turbo")
+    assert status == core.GATE_ERROR and "timestamps" in reason

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -384,10 +385,12 @@ def _duration(video: str, *, audio_stream: bool = False) -> float:
         return 0
 
 
-def _has_audio(video: str) -> bool:
+def _has_audio(video: str, *, strict: bool = False) -> bool:
     """True if the file carries at least one audio stream."""
     r = _run(["ffprobe", "-v", "error", "-select_streams", "a",
               "-show_entries", "stream=codec_type", "-of", "csv=p=0", video])
+    if strict and r.returncode:
+        raise RuntimeError(f"ffprobe could not check the audio track: {r.stderr.strip()}")
     return bool(r.stdout.strip())
 
 
@@ -1193,8 +1196,12 @@ _MLX_MODELS = {
 GATE_ACCEPTED = "accepted"    # speech found, transcript written
 GATE_NO_SIGNAL = "no_signal"  # engine ran fine, heard no speech — terminal verdict
 GATE_ERROR = "error"          # engine unavailable/crashed — fallback may run
-# set by transcribe() so the manifest can say so instead of "(transcription failed)"
-_last_run_no_speech = False
+
+
+def _gate_error(reason: str) -> tuple[str, str]:
+    """Keep the reason for the caller in case no fallback succeeds."""
+    print(f"  ! {reason}", file=sys.stderr)
+    return GATE_ERROR, reason
 
 
 VAD_SPEECH = "speech"          # speech found; .audio holds it with the silence removed
@@ -1217,6 +1224,7 @@ class _VadGate(NamedTuple):
     audio: object | None = None
     tsmap: object | None = None
     duration: float = 0.0
+    reason: str = ""
 
 
 def _vad_speech_audio(wav: str) -> _VadGate:
@@ -1246,13 +1254,11 @@ def _vad_speech_audio(wav: str) -> _VadGate:
     try:
         audio = decode_audio(wav, sampling_rate=16000)
     except Exception as e:
-        print(f"  ! VAD pre-gate could not read {os.path.basename(wav)}: {e}")
-        return _VadGate(VAD_UNREADABLE)
+        return _VadGate(VAD_UNREADABLE, reason=f"could not read {os.path.basename(wav)}: {e}")
     try:
         chunks = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=500))
     except Exception as e:
-        print(f"  ! VAD pre-gate failed on {os.path.basename(wav)}: {e}")
-        return _VadGate(VAD_FAILED)
+        return _VadGate(VAD_FAILED, reason=f"failed on {os.path.basename(wav)}: {e}")
     duration = len(audio) / 16000
     if not chunks:
         return _VadGate(VAD_SILENT, duration=duration)
@@ -1292,13 +1298,10 @@ def _transcribe_faster_whisper(wav: str, out_dir: str, lang: str | None, model: 
                                prompt: str | None = None) -> tuple[str, str | None]:
     """In-process transcription via faster-whisper (CTranslate2) — same output
     files as the CLI path (transcript.txt + transcript.json), several times
-    faster and lighter on RAM. Returns the transcript path, or None so the
-    caller falls back to the `whisper` CLI."""
+    faster and lighter on RAM. Returns a gate verdict and the transcript
+    path on success, the reason on error, or None for silence."""
     try:
         from faster_whisper import WhisperModel
-    except ImportError:
-        return GATE_ERROR, None
-    try:
         m = WhisperModel(model, device="auto", compute_type="auto")
         # vad_filter: Silero VAD gates what reaches the model — whisper's classic
         # hallucination is inventing a caption over music/silence (observed: an 8s
@@ -1316,8 +1319,7 @@ def _transcribe_faster_whisper(wav: str, out_dir: str, lang: str | None, model: 
         segs = [{"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
                 for s in seg_iter if s.text.strip()]
     except Exception as e:  # bad model name, OOM, corrupt audio — CLI may still work
-        print(f"  ! faster-whisper failed (model={model}): {e}")
-        return GATE_ERROR, None
+        return _gate_error(f"faster-whisper failed (model={model}): {e}")
     if not segs:
         # The gate ran and found NO speech — that is a result, not a failure.
         # Falling back to the ungated CLI here would reintroduce the exact
@@ -1334,13 +1336,13 @@ def _transcribe_mlx_whisper(wav: str, out_dir: str, lang: str | None, model: str
                             prompt: str | None = None) -> tuple[str, str | None]:
     """Apple-Silicon GPU transcription via mlx-whisper — same output files as the
     other backends (transcript.txt + transcript.json), on the Mac GPU/ANE. Returns a
-    GATE_* verdict + path; GATE_ERROR lets the caller fall back to another backend.
+    GATE_* verdict + path or error reason, as for faster-whisper.
     condition_on_previous_text=False cuts whisper's repetition-loop failure mode
     (matching the faster-whisper path)."""
     try:
         import mlx_whisper
-    except ImportError:
-        return GATE_ERROR, None
+    except ImportError as e:
+        return _gate_error(f"mlx-whisper unavailable: {e}")
     # mlx-whisper has no VAD of its own. Running it ungated would reintroduce the
     # exact failure the faster-whisper path exists to prevent: whisper inventing a
     # caption over silence/music (observed: an 8s music-only clip yielding
@@ -1352,9 +1354,8 @@ def _transcribe_mlx_whisper(wav: str, out_dir: str, lang: str | None, model: str
     except ImportError as e:
         # Silero ships inside faster-whisper, which [mlx] depends on. Missing or
         # too old means a hand-assembled env; refuse rather than transcribe ungated.
-        print(f"  ! mlx-whisper needs faster-whisper >= 1.2 for its VAD pre-gate "
-              f"(pip install 'claude-real-video[mlx]'): {e} — skipping mlx backend")
-        return GATE_ERROR, None
+        return _gate_error(f"mlx-whisper needs faster-whisper >= 1.2 for its VAD pre-gate "
+                           f"(pip install 'claude-real-video[mlx]'): {e} — skipping mlx backend")
     if gate.verdict == VAD_SILENT:
         # The gate ran and found NO speech — terminal, exactly as on the
         # faster-whisper path. Handing the file to mlx anyway would reintroduce
@@ -1367,7 +1368,7 @@ def _transcribe_mlx_whisper(wav: str, out_dir: str, lang: str | None, model: str
         # it try anyway would be an ungated transcription, the one thing this
         # gate exists to prevent. The chain falls to faster-whisper, which brings
         # its own vad_filter.
-        return GATE_ERROR, None
+        return _gate_error(f"mlx-whisper VAD pre-gate: {gate.reason or gate.verdict}")
     repo = model if "/" in model else _MLX_MODELS.get(model, model)
     try:
         result = mlx_whisper.transcribe(
@@ -1376,8 +1377,7 @@ def _transcribe_mlx_whisper(wav: str, out_dir: str, lang: str | None, model: str
             condition_on_previous_text=False,
             **({"initial_prompt": prompt} if prompt else {}))
     except Exception as e:  # bad repo, download failure, OOM — another backend may work
-        print(f"  ! mlx-whisper failed (model={model} -> {repo}): {e}")
-        return GATE_ERROR, None
+        return _gate_error(f"mlx-whisper failed (model={model} -> {repo}): {e}")
     segs = [{"start": float(s.get("start", 0)),
              "end": float(s.get("end", 0)),
              "text": (s.get("text") or "").strip()}
@@ -1388,12 +1388,13 @@ def _transcribe_mlx_whisper(wav: str, out_dir: str, lang: str | None, model: str
     except Exception as e:
         # A timeline we cannot trust is worse than no transcript from this backend:
         # wrong timestamps would silently mis-anchor frames and the KB.
-        print(f"  ! mlx-whisper could not restore timestamps past the VAD gate: {e}")
-        return GATE_ERROR, None
+        return _gate_error(f"mlx-whisper could not restore timestamps past the VAD gate: {e}")
     if not segs:
         # Nothing transcribed is a no-speech verdict; everything thrown away by the
         # bounds check is a broken timeline, and must not masquerade as one.
-        return (GATE_ERROR if spoke else GATE_NO_SIGNAL), None
+        if spoke:
+            return _gate_error("mlx-whisper returned no valid segment timestamps")
+        return GATE_NO_SIGNAL, None
     _write_transcript_json(out_dir, segs)
     dst = os.path.join(out_dir, "transcript.txt")
     with open(dst, "w", encoding="utf-8") as f:
@@ -1406,7 +1407,7 @@ def _transcribe_whisper_package(wav: str, out_dir: str, lang: str | None, model:
     """In-process openai-whisper, for installs where the package is importable but
     its console script is not on PATH (pipx / uv tool). Writes the same artifacts as
     the CLI path — transcript.txt one line per segment, plus transcript.json —
-    and returns None on failure so the caller can still try the CLI."""
+    and returns None when no speech was detected."""
     try:
         import whisper
         kw = {"language": (None if not lang or lang == "auto" else lang)}
@@ -1420,8 +1421,7 @@ def _transcribe_whisper_package(wav: str, out_dir: str, lang: str | None, model:
         except TypeError:  # older openai-whisper: first window only
             result = wm.transcribe(wav, **kw)
     except Exception as e:  # bad model name, OOM, a broken torch install, ...
-        print(f"  ! whisper failed (model={model}): {e}")
-        return None
+        raise RuntimeError(f"whisper failed (model={model}): {e}") from e
     segs = [{"start": round(float(s.get("start", 0)), 3),
              "end": round(float(s.get("end", 0)), 3),
              "text": (s.get("text") or "").strip()}
@@ -1430,6 +1430,8 @@ def _transcribe_whisper_package(wav: str, out_dir: str, lang: str | None, model:
         _write_transcript_json(out_dir, segs)
     dst = os.path.join(out_dir, "transcript.txt")
     body = "\n".join(s["text"] for s in segs) if segs else (result.get("text") or "").strip()
+    if not body:
+        return None
     with open(dst, "w", encoding="utf-8") as f:
         f.write(body + "\n")
     return dst
@@ -1439,7 +1441,9 @@ def transcribe(video: str, out_dir: str, lang: str | None, model: str = "base",
                start: float | None = None, end: float | None = None,
                prompt: str | None = None) -> str | None:
     """Transcribe (optionally only a window) and put cue times back on the source
-    clock, so a windowed run quotes the same timecodes as a full run (issue #16)."""
+    clock, so a windowed run quotes the same timecodes as a full run (issue #16).
+    Return None only for a successful no-speech verdict. Failures propagate to
+    process(), which keeps the frames and reports the reason."""
     path = _transcribe_impl(video, out_dir, lang, model, start, end, prompt=prompt)
     if start:
         _shift_transcript_artifacts(out_dir, start)
@@ -1470,14 +1474,20 @@ def _shift_transcript_artifacts(out_dir: str, start: float) -> None:
         pass
 
 
+def _check_transcription_output(result: subprocess.CompletedProcess, path: str) -> None:
+    if result.returncode or not os.path.isfile(path):
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        reason = detail[-1] if detail else f"missing {os.path.basename(path)}"
+        raise RuntimeError(f"{result.args[0]} (exit {result.returncode}): {reason}")
+
+
 def _transcribe_impl(video: str, out_dir: str, lang: str | None, model: str = "base",
                      start: float | None = None, end: float | None = None,
                      prompt: str | None = None) -> str | None:
-    """Optional: extract audio + transcribe. Prefers faster-whisper when the
-    package is installed (pip install 'claude-real-video[fast]'), then in-process
-    openai-whisper, and finally the `whisper` CLI."""
+    """Extract audio and try the gated engines before falling back to Whisper."""
     if not _have("whisper") and not _whisper_available() and not _have_faster_whisper() and not _have_mlx_whisper():
-        return None
+        raise RuntimeError("no transcriber installed — pip install 'claude-real-video[fast]' "
+                           "or pip install openai-whisper")
     # audio.wav is a 16kHz mono *working file* for whisper only — the user-facing
     # keep_audio artifact is audio.m4a (extract_full_audio), so this one is
     # always removed once transcription is done.
@@ -1485,13 +1495,11 @@ def _transcribe_impl(video: str, out_dir: str, lang: str | None, model: str = "b
     # issue #16: only the requested window reaches whisper — on a 47-minute call
     # where 15 minutes matter, transcribing the rest is the bulk of the wait.
     pre, post = _window_args(start, end)
-    _run(["ffmpeg", "-y", *pre, "-i", video, "-vn", "-ar", "16000", "-ac", "1",
-          *post, wav, "-hide_banner", "-loglevel", "error"])
-    if not os.path.exists(wav):
-        return None
+    temporary = ["wav"]
     try:
-        global _last_run_no_speech
-        _last_run_no_speech = False
+        audio = _run(["ffmpeg", "-y", *pre, "-i", video, "-vn", "-ar", "16000", "-ac", "1",
+                      *post, wav, "-hide_banner", "-loglevel", "error"])
+        _check_transcription_output(audio, wav)
         # Prefer mlx-whisper on Apple Silicon (GPU/ANE, several× faster than
         # faster-whisper's CPU-only CTranslate2), then faster-whisper (CPU), then the
         # openai-whisper CLI fallback below. Each returns a GATE_* verdict:
@@ -1502,19 +1510,22 @@ def _transcribe_impl(video: str, out_dir: str, lang: str | None, model: str = "b
             _backends.append(_transcribe_mlx_whisper)
         if _have_faster_whisper():
             _backends.append(_transcribe_faster_whisper)
+        error = None
         for _backend in _backends:
-            status, path = _backend(wav, out_dir, lang, model,
-                                    **({"prompt": prompt} if prompt else {}))
+            status, detail = _backend(wav, out_dir, lang, model,
+                                      **({"prompt": prompt} if prompt else {}))
             if status == GATE_ACCEPTED:
-                return path
+                return detail
             if status == GATE_NO_SIGNAL:
-                _last_run_no_speech = True
                 return None
+            error = detail
         # GATE_ERROR is the only status allowed to reach the ungated CLI fallback
         if not _have("whisper"):
             # No console script on PATH: on an isolated install the package is
             # still importable, so run it in-process rather than skipping speech.
-            return _transcribe_whisper_package(wav, out_dir, lang, model, prompt=prompt) if _whisper_available() else None
+            if _whisper_available():
+                return _transcribe_whisper_package(wav, out_dir, lang, model, prompt=prompt)
+            raise RuntimeError(error or "no Whisper backend could transcribe the audio")
         # json carries per-segment timestamps (saved as transcript.json); txt stays
         # the plain fallback. "all" writes both plus srt/vtt/tsv we clean up.
         cmd = ["whisper", wav, "--model", model, "--output_format", "all", "--output_dir", out_dir]
@@ -1523,28 +1534,75 @@ def _transcribe_impl(video: str, out_dir: str, lang: str | None, model: str = "b
         if prompt:
             cmd += ["--initial_prompt", prompt]
         res = _run(cmd)
-        if res.returncode != 0:  # don't fail silently — say why (old whisper w/o turbo, OOM, ...)
-            tail = (res.stderr or res.stdout or "").strip().splitlines()[-3:]
-            print("  ! whisper failed (model=%s):\n    %s" % (model, "\n    ".join(tail)))
+        temporary.extend(["txt", "json", "srt", "vtt", "tsv"])
+        src = os.path.join(out_dir, "audio.txt")
+        _check_transcription_output(res, src)
+        with open(src, encoding="utf-8") as f:
+            if not any(line.strip() for line in f):
+                return None
         jsrc = os.path.join(out_dir, "audio.json")
         if os.path.exists(jsrc):
             _write_transcript_json(out_dir, _segments_from_whisper_json(jsrc))
-        for ext in ("json", "srt", "vtt", "tsv"):  # tidy whisper's extra outputs
+        dst = os.path.join(out_dir, "transcript.txt")
+        os.replace(src, dst)
+        return dst
+    finally:
+        for ext in temporary:
             try:
                 os.remove(os.path.join(out_dir, f"audio.{ext}"))
             except OSError:
                 pass
-        src = os.path.join(out_dir, "audio.txt")
-        dst = os.path.join(out_dir, "transcript.txt")
-        if os.path.exists(src):
-            os.replace(src, dst)
-            return dst
-        return None
-    finally:
-        try:
-            os.remove(wav)
-        except OSError:
-            pass
+
+
+def _analyse_transcript(src: str, video: str, out_dir: str, do_transcribe: bool,
+                        lang: str | None, model: str, start: float | None, end: float | None,
+                        prompt: str | None) -> tuple[str | None, str]:
+    """Return the transcript path and a single status line, even on failure."""
+    if not do_transcribe:
+        return None, "skipped by user (--no-transcribe)"
+    try:
+        path = existing_subtitles(src, video, out_dir, start, end)
+        if path:
+            return path, f"ok (platform subtitles) — {path}"
+        if not _has_audio(video, strict=True):
+            return None, "no speech detected (no audio track)"
+        path = transcribe(video, out_dir, lang, model=model, start=start, end=end, prompt=prompt)
+        if path:
+            return path, f"ok (whisper) — {path}"
+        return None, "no speech detected"
+    except Exception as exc:  # optional transcription must never cost the frames
+        reason = " ".join(str(exc).split())[:200] or type(exc).__name__
+        return None, f"failed — {reason}"
+
+
+def read_transcript_note(manifest: str | os.PathLike) -> str:
+    """Read the saved outcome on a cache hit, never from the quoted transcript."""
+    with open(manifest, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("transcript: "):
+                note = line.removeprefix("transcript: ").strip()
+                break
+            if line.startswith(("(reader: read the transcript", TRANSCRIPT_BEGIN)):
+                return ""
+        else:
+            return ""
+
+    # Older manifests recorded the outcome in prose. Keep their cache hits.
+    if note.endswith(" (transcribed by whisper)"):
+        return "ok (whisper) — " + note.removesuffix(" (transcribed by whisper)")
+    if note.endswith(" (from the video's own subtitles)"):
+        return "ok (platform subtitles) — " + note.removesuffix(" (from the video's own subtitles)")
+    if note == "(skipped: --no-transcribe)":
+        return "skipped by user (--no-transcribe)"
+    if note.startswith("(none — the voice-activity gate heard no speech"):
+        return "no speech detected"
+    if note == "(none — this video has no subtitles and no audio track)":
+        return "no speech detected (no audio track)"
+    if note.startswith("(none — no existing subtitles; install a transcriber"):
+        return "failed — no transcriber installed"
+    if note == "(none — transcription failed)":
+        return "failed — the earlier analysis recorded no error details"
+    return note
 
 
 def _label_transcript_speakers(out_dir: str, transcript: str, turns: list[dict]) -> int:
@@ -1728,26 +1786,8 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
         if llc:
             print(f"  llc project: {llc} (open in lossless-cut — every scene is a segment)")
 
-    # Text for the LLM: prefer subtitles the video already has (faster + more
-    # accurate); only fall back to Whisper when there are none. Be honest about
-    # *why* there's no transcript — a silent video is not a missing whisper install.
-    transcript = None
-    if not do_transcribe:
-        note = "(skipped: --no-transcribe)"
-    elif (transcript := existing_subtitles(src, video, out_dir, start, end)):
-        note = f"{transcript} (from the video's own subtitles)"
-    elif not _has_audio(video):
-        # Check for audio *before* blaming a missing whisper install — a silent
-        # video would otherwise tell the user to go install whisper for nothing.
-        note = "(none — this video has no subtitles and no audio track)"
-    elif not _have("whisper") and not _whisper_available() and not _have_faster_whisper() and not _have_mlx_whisper():
-        note = "(none — no existing subtitles; install a transcriber: pip install 'claude-real-video[fast]' or pip install openai-whisper)"
-    else:
-        transcript = transcribe(video, out_dir, lang, model=whisper_model,
-                                start=start, end=end, prompt=prompt)
-        note = (f"{transcript} (transcribed by whisper)" if transcript else
-                ("(none — the voice-activity gate heard no speech; music/ambient-only audio)"
-                 if _last_run_no_speech else "(none — transcription failed)"))
+    transcript, note = _analyse_transcript(src, video, out_dir, do_transcribe, lang,
+                                          whisper_model, start, end, prompt)
 
     # Optional speaker diarization (who spoke when): label each transcript
     # segment with SPEAKER_XX so multi-person conversations stay readable.

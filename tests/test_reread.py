@@ -5,7 +5,10 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import wave
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -96,6 +99,8 @@ def test_no_soundtrack(movie, tmp_path):
                     str(silent)], check=True)
     with pytest.raises(ValueError, match="no audio track"):
         reread.read(str(silent), 0, 1, tmp_path, audio_only=True)
+    result = core.process(str(silent), str(tmp_path / "watch"))
+    assert result.transcript_note == "no speech detected (no audio track)"
 
 
 @pytest.fixture
@@ -112,6 +117,136 @@ def _call(server, tool, **args):
     return getattr(result, "content", result)  # 2.x CallToolResult or 1.x content list
 
 
+@pytest.fixture
+def whisper_model(monkeypatch):
+    model = Mock()
+    monkeypatch.setitem(sys.modules, "faster_whisper",
+                        SimpleNamespace(WhisperModel=Mock(return_value=model)))
+    monkeypatch.setattr(core, "_have_mlx_whisper", lambda: False)
+    monkeypatch.setattr(core, "_have_faster_whisper", lambda: True)
+    monkeypatch.setattr(core, "_whisper_available", lambda: False)
+    monkeypatch.setattr(core, "_have", lambda tool: False)
+    return model
+
+
+def test_mcp_prompt_reaches_whisper_and_keys_cache(server, movie, whisper_model):
+    source = str(movie)
+
+    def transcribe(wav, **kwargs):
+        text = kwargs.get("hotwords", "default spelling")
+        return iter([SimpleNamespace(start=0, end=1, text=text)]), None
+
+    whisper_model.transcribe.side_effect = transcribe
+
+    for hint in (None, "kubectl", "etcd", None):
+        options = {"prompt": hint} if hint else {}
+        expected = hint or "default spelling"
+        fresh = _call(server, "watch_video", source=source, **options)[0].text
+        assert "cached analysis" not in fresh and expected in fresh
+        cached = _call(server, "watch_video", source=source, **options)[0].text
+        assert "cached analysis" in cached and expected in cached
+        assert "transcript: ok (whisper)" in fresh and "transcript: ok (whisper)" in cached
+        assert expected in server.get_transcript(source)[0]
+    prompts = [call.kwargs.get("hotwords") for call in whisper_model.transcribe.call_args_list]
+    assert prompts == [None, "kubectl", "etcd", None]
+
+
+def test_mcp_subtitles_and_user_skip_do_not_share_a_cache_hit(server, movie):
+    movie.with_suffix(".srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nSpoken words\n", encoding="utf-8")
+    source = str(movie)
+    for enabled in (True, False, True):
+        result = server.watch_video(source, transcribe=enabled)[0]
+        expected = "ok (platform subtitles)" if enabled else "skipped by user (--no-transcribe)"
+        for text in (result, server.get_transcript(source)[0]):
+            assert f"transcript: {expected}" in text
+            assert ("Spoken words" in text) == enabled
+
+
+def test_mcp_old_unprompted_cache_preserves_failure(server, tmp_path):
+    source = str(tmp_path / "moved.mp4")
+    folder = server._out_dir_for(source)
+    (folder / "frames").mkdir(parents=True)
+    (folder / "MANIFEST.txt").write_text(
+        "transcript: (none — transcription failed)\n"
+        f"{core.TRANSCRIPT_BEGIN}\ntranscript: no speech detected\n", encoding="utf-8")
+    result = server.watch_video(source)[0]
+    assert "cached analysis" in result
+    assert "transcript: failed" in result and "no speech" not in result
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_mcp_distinguishes_failure_from_silence(server, movie, whisper_model, fail):
+    if fail:
+        whisper_model.transcribe.side_effect = TypeError(
+            "open() got an unexpected keyword argument 'metadata_errors'\n" + "x" * 500)
+    else:
+        whisper_model.transcribe.return_value = iter([]), None
+    source = str(movie)
+    fresh = _call(server, "watch_video", source=source)
+    assert fresh[1].type == "image"
+    cached = server.watch_video(source)[0]
+    assert "cached analysis" in cached
+    manifest = server._out_dir_for(source) / "MANIFEST.txt"
+    note = core.read_transcript_note(manifest)
+    if fail:
+        assert note.startswith("failed") and "metadata_errors" in note
+        assert len(note) < 220
+    else:
+        assert note == "no speech detected"
+    for text in (fresh[0].text, cached, server.get_transcript(source)[0]):
+        assert f"transcript: {note}" in text
+        assert ("no speech" in text) != fail
+        assert "x" * 500 not in text
+
+
+def test_cli_failed_transcription_still_returns_frames(movie, tmp_path, monkeypatch, capsys):
+    from claude_real_video import cli, memory
+
+    monkeypatch.delenv("CRV_NO_MEMORY", raising=False)
+    monkeypatch.setattr(memory, "DB_PATH", tmp_path / "memory.db")
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["crv", str(movie), "-o", str(out)])
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("decoder failed")
+
+    monkeypatch.setattr(core, "transcribe", broken)
+    cli.main()
+    assert list((out / "frames").glob("*.jpg"))
+    assert "transcript: failed — decoder failed" in capsys.readouterr().out
+    cli.main()
+    cached = capsys.readouterr().out
+    assert "Already watched" in cached and "transcript: failed — decoder failed" in cached
+
+
+@pytest.mark.parametrize("exit_code, output, expected", [
+    (0, "  \n", "no speech detected"),
+    (0, None, "failed — whisper (exit 0): missing audio.txt"),
+    (1, "partial", "failed — whisper (exit 1): model failed"),
+])
+def test_whisper_cli_empty_missing_and_partial_output(movie, tmp_path, monkeypatch,
+                                                     exit_code, output, expected):
+    out = tmp_path / "watch"
+    run = core._run
+
+    def fake_whisper(cmd):
+        if cmd[0] != "whisper":
+            return run(cmd)
+        if output is not None:
+            (out / "audio.txt").write_text(output, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, exit_code, "", "model failed" if exit_code else "")
+
+    monkeypatch.setattr(core, "_have_mlx_whisper", lambda: False)
+    monkeypatch.setattr(core, "_have_faster_whisper", lambda: False)
+    monkeypatch.setattr(core, "_have", lambda tool: tool == "whisper")
+    monkeypatch.setattr(core, "_run", fake_whisper)
+    result = core.process(str(movie), str(out))
+    assert result.transcript_note == expected
+    assert result.transcript_path is None and result.frame_count
+    assert not (out / "transcript.txt").exists()
+
+
 def test_mcp_revisit_deduped_moment_and_listen(server, movie):
     source = str(movie)
     server.watch_video(source, transcribe=False)
@@ -119,6 +254,8 @@ def test_mcp_revisit_deduped_moment_and_listen(server, movie):
     assert len(list((cached / "frames").glob("*.jpg"))) == 1
     # Simulate a local original moved after watching. Keep only the cached copy.
     movie.rename(movie.with_suffix(".moved"))
+    with pytest.raises(FileNotFoundError):
+        server.watch_video(source, prompt="kubectl")
     args = dict(source=source, start=2.125, end=3.125)
     parts = _call(server, "read_video", **args, fps=2, audio=True)
     assert [p.type for p in parts[:-1]] == ["text", "text", "image", "text", "image"]
@@ -195,7 +332,6 @@ def test_old_sdk_audio_fallback(server, movie, monkeypatch):
 
 @pytest.mark.parametrize("command", ["read", "listen"])
 def test_cli_revisit(command, movie, tmp_path, monkeypatch, capsys):
-    import sys
     from claude_real_video import cli
     out = tmp_path / command
     argv = ["crv", command, str(movie), "--from", "0:01.125", "--to", "2.125", "-o", str(out)]
