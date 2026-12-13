@@ -1,4 +1,4 @@
-## Unreleased
+## 2.1.0 — 2026-12-13
 
 - MCP `watch_video` accepts a `prompt` vocabulary hint for Whisper, just like
   CLI `--prompt`. Changing the hint refreshes the cached analysis.
