@@ -2,7 +2,43 @@
 
 **CRV: the video intelligence engine for AI agents**
 
+Let your AI agent watch a video: see the frames, read what was said, rewind to any moment, hear the audio. Free, open source, and it runs on your machine.
+
 [![PyPI](https://img.shields.io/pypi/v/claude-real-video)](https://pypi.org/project/claude-real-video/) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://pypi.org/project/claude-real-video/) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![HN front page](https://img.shields.io/badge/Hacker%20News-front%20page-orange)](https://news.ycombinator.com/item?id=48766005)
+
+## Get started
+
+```bash
+pip install "claude-real-video[whisper]"
+npx skills add HUANGCHIHHUNGLeo/claude-real-video   # adds the skill to Claude Code, Cursor, Codex, Copilot, Gemini CLI & 50+ agent hosts
+```
+
+Then paste a video link into your agent and ask about it. No API key, no account. (Just want the command line? `crv "<url>"` works with only the pip install.) crv is the short name for claude-real-video.
+
+Windows: if `crv` isn't found after installing, run `python -m claude_real_video` instead (same options).
+
+Claude Code plugin marketplace (enable auto-update in /plugin → Marketplaces if you want it):
+
+```
+/plugin marketplace add HUANGCHIHHUNGLeo/claude-real-video
+/plugin install claude-real-video@claude-real-video
+```
+
+## What your agent gets, free
+
+| Your agent can... | How |
+|---|---|
+| See the video | Scene-aware keyframes, near-duplicates dropped, every frame timestamped |
+| Know what was said | A timestamped transcript from Whisper, run locally |
+| Rewind to check a detail | `read_video` pulls fresh frames from any stretch of the original and can crop in |
+| Hear it | `listen_audio` hands back the original audio for that stretch |
+| Run it for nothing | MIT licensed. crv itself needs no API key and no account |
+
+The video is processed on your machine. Your agent's model may still cost money, and an MCP client may send the returned frames, audio and text to its model provider. Hearing audio directly needs a client and model that accept it.
+
+![demo](https://raw.githubusercontent.com/HUANGCHIHHUNGLeo/claude-real-video/master/docs/demo.gif)
+
+> Same 58-second clip: fixed 1 fps sampling = **58 frames**. crv keeps the **26 that actually differ** — and `--grid` packs them into **3 contact sheets**. Fewer tokens, nothing missed.
 
 [![Can Claude watch a video? Same question to ChatGPT, Gemini and Claude](https://img.youtube.com/vi/QRuh1oByT3M/hqdefault.jpg)](https://youtu.be/QRuh1oByT3M)
 
@@ -16,33 +52,7 @@
 
 60-second real demo — real install, real run, real viewer.
 
-**Let Claude — or any LLM — actually watch a video.**
-
-```bash
-pip install "claude-real-video[whisper]"
-npx skills add HUANGCHIHHUNGLeo/claude-real-video   # one command, installs the skill into Claude Code, Cursor, Codex, Copilot, Gemini CLI & 50+ agent hosts
-```
-
-Claude Code plugin marketplace (enable auto-update in /plugin → Marketplaces if you want it):
-
-```
-/plugin marketplace add HUANGCHIHHUNGLeo/claude-real-video
-/plugin install claude-real-video@claude-real-video
-```
-
-Then paste a video link into your agent and ask about it. (CLI-only use? `crv "<url>"` works with just the pip install.)
-
-> **Naming:** crv is the short name for claude-real-video (the PyPI package). The paid add-on, **crv Pro**, is sold at [leoaido.com/crv-pro](https://leoaido.com/crv-pro/).
-
-![demo](https://raw.githubusercontent.com/HUANGCHIHHUNGLeo/claude-real-video/master/docs/demo.gif)
-
 > ▶ **New: the 40-second film** — [*my AI agent learned to watch videos (and stopped working)*](https://youtu.be/xFqPtcju_xo)
-
-> Same 58-second clip: fixed 1 fps sampling = **58 frames**. crv keeps the **26 that actually differ** — and `--grid` packs them into **3 contact sheets**. Fewer tokens, nothing missed.
-
-> **crv Pro 0.11 (Dec 15):** I'm glad Astra 6.3 has finally caught up with us, so we decided to update. Pro can now go back to any moment of a video: `crv-pro read` shows the original frames, `crv-pro listen` plays that stretch of audio, and `crv-pro-mcp` gives Claude the same tools, on top of Pro's gesture, expression, voice and sound analysis. [Get crv Pro](https://leoaido.com/crv-pro/)
-
-> **On Codex CLI?** ▶ [36-second demo](https://youtu.be/XLtBXlcBRzE) · [Real Video for Codex](https://capafy.ai/agent/real-video-for-codex/3594524971) is a self-contained build for it. You ask Codex about a video, it runs one command, then reads a `SUMMARY.md` with chapters, a timecoded transcript and **the text that was on screen**, which this free edition leaves out. So it can quote the config block on the slide at 12:40, not only what the speaker said about it, and it answers you in `hh:mm:ss`. Download, frames, transcription and text recognition all run on your machine, and the tool itself needs no API key and no account. Ships with the Codex skill and a `crv-easy doctor` self-check. Python 3.10 to 3.14, macOS or Windows 11 native. One-time $9.90: [get it on Capafy](https://capafy.ai/agent/real-video-for-codex/3594524971) or [buy with card via Lemon Squeezy](https://leoaido.lemonsqueezy.com/buy/cbbead56-5838-43fd-a00c-62b53b0de13e?checkout%5Bcustom%5D%5Bref%5D=github-readme).
 
 ## What it does
 
@@ -460,6 +470,10 @@ The free tool gives your AI keyframes and a transcript — enough to know **what
 - **Memory across your library (`crv-pro-ask`)** — search everything Pro has watched by what the camera and the voice did: `--camera zoom` (every zoom you've ever watched), `--track emotion --label angry`, `--rhythm` (cuts/min ranked). The free `crv-ask` searches words; these search measurements the free edition never takes.
 
 One-time purchase, license key by email: https://leoaido.com/crv-pro/
+
+> **crv Pro 0.11 (Dec 15):** I'm glad Astra 6.3 has finally caught up with us, so we decided to update. Pro can now go back to any moment of a video: `crv-pro read` shows the original frames, `crv-pro listen` plays that stretch of audio, and `crv-pro-mcp` gives Claude the same tools, on top of Pro's gesture, expression, voice and sound analysis. [Get crv Pro](https://leoaido.com/crv-pro/)
+
+> **On Codex CLI?** ▶ [36-second demo](https://youtu.be/XLtBXlcBRzE) · [Real Video for Codex](https://capafy.ai/agent/real-video-for-codex/3594524971) is a self-contained build for it. You ask Codex about a video, it runs one command, then reads a `SUMMARY.md` with chapters, a timecoded transcript and **the text that was on screen**, which this free edition leaves out. So it can quote the config block on the slide at 12:40, not only what the speaker said about it, and it answers you in `hh:mm:ss`. Download, frames, transcription and text recognition all run on your machine, and the tool itself needs no API key and no account. Ships with the Codex skill and a `crv-easy doctor` self-check. Python 3.10 to 3.14, macOS or Windows 11 native. One-time $9.90: [get it on Capafy](https://capafy.ai/agent/real-video-for-codex/3594524971) or [buy with card via Lemon Squeezy](https://leoaido.lemonsqueezy.com/buy/cbbead56-5838-43fd-a00c-62b53b0de13e?checkout%5Bcustom%5D%5Bref%5D=github-readme).
 
 ---
 
