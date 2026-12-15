@@ -32,7 +32,7 @@ Claude Code plugin marketplace (enable auto-update in /plugin → Marketplaces i
 
 Then paste a video link into your agent and ask about it. (CLI-only use? `crv "<url>"` works with just the pip install.)
 
-> **Naming:** crv is the short name for claude-real-video (the PyPI package). The paid add-on, **crv Pro**, is sold on Capafy under the listing name "llm-real-video Pro".
+> **Naming:** crv is the short name for claude-real-video (the PyPI package). The paid add-on, **crv Pro**, is sold at [leoaido.com/crv-pro](https://leoaido.com/crv-pro/).
 
 ![demo](https://raw.githubusercontent.com/HUANGCHIHHUNGLeo/claude-real-video/master/docs/demo.gif)
 
@@ -40,7 +40,7 @@ Then paste a video link into your agent and ask about it. (CLI-only use? `crv "<
 
 > Same 58-second clip: fixed 1 fps sampling = **58 frames**. crv keeps the **26 that actually differ** — and `--grid` packs them into **3 contact sheets**. Fewer tokens, nothing missed.
 
-> **This free version lets your AI *see* the video.** [crv Pro](https://leoaido.com/crv-pro/) lets it *understand* it — how it was shot (cut rhythm, camera moves) plus a timestamped timeline of what frames can't show: gestures, expressions, voice pitch shifts, emotion, sound events. One-time price $29 — [get it on Capafy](https://capafy.ai/agent/llm-real-video-pro-let-any-llm-watch-videos/5451082151) or [buy with card via Lemon Squeezy](https://leoaido.lemonsqueezy.com/checkout/buy/ff552000-adc0-49f1-8eec-5e8ada1905a1).
+> **crv Pro 0.11 (Dec 15):** I'm glad Astra 6.3 has finally caught up with us, so we decided to update. Pro can now go back to any moment of a video: `crv-pro read` shows the original frames, `crv-pro listen` plays that stretch of audio, and `crv-pro-mcp` gives Claude the same tools, on top of Pro's gesture, expression, voice and sound analysis. [Get crv Pro](https://leoaido.com/crv-pro/)
 
 > **On Codex CLI?** ▶ [36-second demo](https://youtu.be/XLtBXlcBRzE) · [Real Video for Codex](https://capafy.ai/agent/real-video-for-codex/3594524971) is a self-contained build for it. You ask Codex about a video, it runs one command, then reads a `SUMMARY.md` with chapters, a timecoded transcript and **the text that was on screen**, which this free edition leaves out. So it can quote the config block on the slide at 12:40, not only what the speaker said about it, and it answers you in `hh:mm:ss`. Download, frames, transcription and text recognition all run on your machine, and the tool itself needs no API key and no account. Ships with the Codex skill and a `crv-easy doctor` self-check. Python 3.10 to 3.14, macOS or Windows 11 native. One-time $9.90: [get it on Capafy](https://capafy.ai/agent/real-video-for-codex/3594524971) or [buy with card via Lemon Squeezy](https://leoaido.lemonsqueezy.com/buy/cbbead56-5838-43fd-a00c-62b53b0de13e?checkout%5Bcustom%5D%5Bref%5D=github-readme).
 
@@ -459,11 +459,7 @@ The free tool gives your AI keyframes and a transcript — enough to know **what
 - **Breakdown report (`--breakdown`)** — hook analysis, pacing curve, camera language, and a rubric your own LLM completes into a full teardown.
 - **Memory across your library (`crv-pro-ask`)** — search everything Pro has watched by what the camera and the voice did: `--camera zoom` (every zoom you've ever watched), `--track emotion --label angry`, `--rhythm` (cuts/min ranked). The free `crv-ask` searches words; these search measurements the free edition never takes.
 
-One-time price **$29**:
-
-- **Buy on Capafy** (instant download, license key included): https://capafy.ai/agent/llm-real-video-pro-let-any-llm-watch-videos/5451082151
-- **Buy with credit card** (Lemon Squeezy checkout, instant download): https://leoaido.lemonsqueezy.com/checkout/buy/ff552000-adc0-49f1-8eec-5e8ada1905a1
-- Product page & demo: https://leoaido.com/crv-pro/
+One-time purchase, license key by email: https://leoaido.com/crv-pro/
 
 ---
 
