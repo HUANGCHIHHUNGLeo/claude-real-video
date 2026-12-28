@@ -15,20 +15,26 @@ Requires the optional dependency group:  pip install 'claude-real-video[mcp]'
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
+import ipaddress
 import os
 import re
 import sys
 import tempfile
 import time
+import urllib.request
+from http import HTTPStatus
 from pathlib import Path
 
 try:  # mcp >= 2.0
     from mcp.server.mcpserver import MCPServer as _ServerClass, Image
+    from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:
     try:  # mcp 1.x
         from mcp.server.fastmcp import FastMCP as _ServerClass, Image
+        from mcp.server.fastmcp.exceptions import ToolError
     except ImportError:  # pragma: no cover
         print(
             "The MCP server needs the optional 'mcp' dependency.\n"
@@ -42,7 +48,7 @@ try:
 except ImportError:  # older MCP 1.x
     AudioContent = None
 
-from . import core, reread
+from . import core, netguard, reread
 
 # Analyses are cached per source under one root so repeated questions about the
 # same video (or a follow-up get_frames call) never re-download or re-extract.
@@ -91,6 +97,91 @@ def _read_capped(path: Path, cap: int) -> str:
     return text[:cap] + f"\n…[transcript truncated at {cap} characters — read {path} for the rest]"
 
 
+# All that a client gets to read of yt-dlp's errors: these words, never the rest of the line.
+# They are about the video or the site. The rest may quote this machine (a path, an address, a
+# login), in more ways than any list of what to leave out could cover.
+_THING = r"(?:(?:this|the|requested) )?(?:video|content|post|tweet|clip|playlist|livestream|broadcast)"
+_ABOUT_THE_VIDEO = re.compile("|".join((
+    # gone, private, not for this region, or not a video
+    _THING + r" (?:(?:is|was|has been) )?(?:private|unavailable|not available|no longer available|removed|deleted)"
+             r"(?: in your (?:country|region)| from your location due to geo restriction)?",
+    r"private video|the uploader has not made this video available in your country|blocked it in your country",
+    r"no (?:video|media)s? (?:could be )?found(?: in this (?:post|tweet))?|there is no video in this post",
+    r"this livestream has ended|the channel is not currently live",
+    r"this live event will begin in (?:a few moments|\d+ (?:minute|hour|day)s?)",
+    # only for someone who is logged in
+    r"sign in to confirm (?:your age|you.re not a bot)|please sign in",
+    _THING + r" is (?:only available )?(?:for|to) (?:registered|premium) (?:users|members)",
+    _THING + r" (?:is only available for (?:subscribers|members)|requires (?:a subscription|login))",
+    r"join this channel to get access to members-only content|you need to log in to access this content",
+    r"the webpage request was redirected to the login page|instagram sent an empty media response",
+    r"(?:nsfw tweet|this video is age-restricted and) requires authentication|account authentication is required",
+    r"you (?:are not authorized|do not have permission) to view this (?:protected )?(?:post|tweet)",
+    r"fresh cookies \(not necessarily logged in\) are needed|this video is protected by a password",
+    # what the site answered. Not 407, 502 or 511: those may come from a proxy, or from the check
+    *(rf"HTTP Error {n}(?:: {HTTPStatus(n).phrase})?\b" for n in (401, 403, 404, 410, 412, 429, 451, 500, 503)),
+    r"you have exceeded the rate-limit|your ip address is blocked from accessing this post",
+    r"this content isn.t available, try again later",
+    # nothing yt-dlp can download, or not any more
+    r"unsupported url|requested format is not available|no video formats found",
+    r"this video is DRM protected|the requested site is known to use DRM protection",
+    r"unable to extract|the page needs to be reloaded",
+)), re.I)
+# A path in quotes ends with them. Any other ends with the last word of the line that has a
+# slash, because folder names may contain spaces.
+_PATH_START = r"(?:file:/*)?(?:~[\w.-]*[/\\]|/(?=[^\s/])|[A-Za-z]:[/\\](?!/)|\\\\)"
+_PATH = re.compile(rf"""(?<=(['"`])){_PATH_START}.*?(?=\1(?!\w))|"""
+                   rf"""(?<![^\s'"`(\[]){_PATH_START}(?:.*[/\\])?(?:[^\s'"`]|['"`](?=\w))*""")
+_ADDRESS = re.compile(r"(?<![\w.:])\[?((?:\d{1,3}\.){3}\d{1,3}|(?:[\da-f]{0,4}:){2,7}[\da-f]{1,4}(?:(?:\.\d{1,3}){3})?)"
+                      r"(?:%\w+)?\]?(?!\.?\w)(?::\d+| port \d+)?", re.I)
+_NOT_REACHED = re.compile(r"\(caused by (?:Transport|Proxy|SSL|CertificateVerify)Error\(|_ssl\.c:|curl: \(|"
+                          r"\[WinError 1[01]\d{3}\]|timed out|Connection aborted|Remote end closed|"
+                          r"Tunnel connection failed|HTTP Error 502: (?:\[|the configured proxy)")
+
+
+def _masked(text: str, source: str, proxies: list[str]) -> str:
+    """text without the paths, addresses and proxies of this machine and its network. What
+    the client wrote itself in source may stay."""
+    def address(found: re.Match) -> str:
+        try:
+            ipaddress.ip_address(found[1])
+        except ValueError:   # a time or the like
+            return found[0]
+        return found[0] if found[0] in source else "[address]"
+
+    text = _PATH.sub("[path]", text)
+    for proxy in proxies:
+        host = re.match(r"(?:.*://)?(?:.*@)?(\[.*\]|[^:/?#]+)", proxy)
+        if host and host[1] not in source:
+            text = re.sub(rf"""(?i)(?<![\w.-])(?:[^\s'"]*@)?{re.escape(host[1])}(?::\d+)?(?![\w-]|\.\w)""",
+                          "[proxy]", text)
+    return _ADDRESS.sub(address, text)
+
+
+def _why_it_failed(error: RuntimeError, source: str, checked: bool) -> str:
+    """The message of a failed download for the client: what yt-dlp said about the video or the
+    site, else where to find the reason, and the way out if the check may be the cause."""
+    text, _, advice = str(error).partition("\nInstalled yt-dlp: ")
+    text, said, reason = text.partition("\nyt-dlp said:\n")
+    if said:
+        # \S*: the codes of a color. The text is on the next line when it overwrites the progress.
+        errors = re.findall(r"(?m)^\S*ERROR:\S* *\n?(.+)", reason)
+        # masked as well: a second net, in case one of the words above lets something through
+        proxies = [proxy for name, proxy in urllib.request.getproxies().items() if name != "no"]
+        with contextlib.suppress(ValueError):
+            proxies.append(netguard.yt_dlp_config_proxy() or "")
+        known = [". ".join(_masked(found[0], source, proxies) for found in _ABOUT_THE_VIDEO.finditer(line))
+                 for line in errors]
+        shown = "\n".join(dict.fromkeys(filter(None, known)))
+        text += said + shown if shown else "\nThe full reason is in the log of the MCP server (stderr)."
+    if re.match(r"[\w.]+\. If ", advice):   # a version, not whatever else the program printed
+        text += "\nInstalled yt-dlp: " + advice
+    if checked and _NOT_REACHED.search(reason) and netguard.upstream_proxy(core._have("yt-dlp")):
+        text += (f"\nIf this host only resolves correctly behind your proxy, set {netguard.ALLOW_ENV}=1 "
+                 "in the MCP server's environment.")
+    return text
+
+
 @mcp_app.tool()
 def watch_video(
     source: str,
@@ -106,6 +197,9 @@ def watch_video(
     transcription was disabled or it failed, with the reason. Use get_frames
     for more keyframes, read_video to revisit any moment in the original,
     or listen_audio to hear the soundtrack.
+    By default http and https URLs that lead to this machine or a private
+    network are refused. Whoever runs the server can allow them with
+    CRV_MCP_ALLOW_PRIVATE_IPS=1.
 
     Args:
         source: Video URL (YouTube, Instagram, ...) or a local file path.
@@ -144,14 +238,26 @@ def watch_video(
         if not remote and not Path(source).is_file() and reread.cached_video(out_dir):
             raise FileNotFoundError(source)
         out_dir.parent.mkdir(parents=True, exist_ok=True)
-        r = core.process(
-            source,
-            str(out_dir),
-            lang=language,
-            do_transcribe=transcribe,
-            prompt=prompt,
-            overwrite=True,
-        )
+        checked = not netguard.allow_private_from_env()
+        try:
+            r = core.process(
+                source,
+                str(out_dir),
+                lang=language,
+                do_transcribe=transcribe,
+                prompt=prompt,
+                overwrite=True,
+                block_private=checked,
+            )
+        except netguard.Refused as e:
+            return [str(e)]
+        except RuntimeError as e:
+            if not str(e).startswith("Download failed."):
+                raise
+            # The SDK passes on the text of a ToolError only: since 2.1 any other exception
+            # is no more than "Error executing tool" for the client.
+            print(e, file=sys.stderr)
+            raise ToolError(_why_it_failed(e, source, checked)) from e
         if prompt_key:
             prompt_file.write_text(prompt_key, encoding="ascii")
         note = r.transcript_note

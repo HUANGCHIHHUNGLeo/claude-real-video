@@ -22,10 +22,33 @@ SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".lrc", ".ttml",
                  ".json3", ".srv1", ".srv2", ".srv3")
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess:
+def _run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     # errors="replace": Latin-1-ish metadata tags crash strict UTF-8 decoding
     # (2,181-video field report — ~40 videos from one generator all died)
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env)
+
+
+def _run_ytdlp(args: list[str], proxy: str | None = None) -> subprocess.CompletedProcess:
+    """Run yt-dlp as a program. With a proxy, everything it does has to go there:
+    the proxy options come last, where they beat the config file and the caller's own,
+    and without the executable the module is run as a program too, because the
+    Python API would share this process's environment."""
+    if not proxy:
+        return _run(["yt-dlp", *args])
+    from . import netguard
+    env = netguard.child_env(proxy)
+    exe = ["yt-dlp"]
+    if not _have("yt-dlp"):
+        # not "-m yt_dlp": that imports from the current directory first, and an MCP
+        # server is usually started in the user's project folder. --ignore-config, because
+        # without the executable a download has never read one.
+        exe = [sys.executable, "-c", "import sys; sys.path[:] = filter(None, sys.path); "
+                                     "import yt_dlp; yt_dlp.main()", "--ignore-config"]
+    # --force-ipv4 is only about reaching the proxy on 127.0.0.1, which a config with
+    # --force-ipv6 or --source-address rules out. How the proxy connects is up to it.
+    # Some requests go to the --geo-verification-proxy instead, if there is one.
+    return _run([*exe, *args, "--force-ipv4", "--proxy", proxy, "--geo-verification-proxy", proxy],
+                env=env)
 
 
 
@@ -203,7 +226,7 @@ def _fmt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:06.3f}"
 
 
-def _fetch_douyin_fallback(src: str, dest: str) -> bool:
+def _fetch_douyin_fallback(src: str, dest: str, proxy: str | None = None) -> bool:
     """Douyin blocks anonymous yt-dlp. The mobile share page still embeds a
     _ROUTER_DATA JSON carrying a direct play address — resolve the short link,
     parse the page with a mobile UA, download the first working URL. Returns
@@ -213,9 +236,13 @@ def _fetch_douyin_fallback(src: str, dest: str) -> bool:
 
     ua = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
           "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+    urlopen = urllib.request.urlopen
+    if proxy:
+        from . import netguard
+        urlopen = netguard.opener(proxy).open
 
     def _get(url: str):
-        return urllib.request.urlopen(
+        return urlopen(
             urllib.request.Request(url, headers={"User-Agent": ua}), timeout=60)
 
     try:
@@ -254,14 +281,14 @@ def _fetch_douyin_fallback(src: str, dest: str) -> bool:
     return False
 
 
-def _remote_info(src: str) -> dict | None:
+def _remote_info(src: str, proxy: str | None = None) -> dict | None:
     """yt-dlp metadata for a URL, via the executable or the Python API (same
     executable-then-API order as the download). Fail-open: None on any error,
     which just means the caller asks for no subtitles and Whisper runs as before."""
-    if _have("yt-dlp"):
+    if proxy or _have("yt-dlp"):
         try:
-            return json.loads(_run(["yt-dlp", "-J", "--skip-download",
-                                    "--no-warnings", src]).stdout)
+            return json.loads(_run_ytdlp(["-J", "--skip-download",
+                                          "--no-warnings", src], proxy).stdout)
         except (json.JSONDecodeError, ValueError, TypeError):
             return None
     try:
@@ -276,7 +303,7 @@ def _remote_info(src: str) -> dict | None:
         return None
 
 
-def remote_subtitle_lang(src: str, lang: str | None = None) -> str | None:
+def remote_subtitle_lang(src: str, lang: str | None = None, proxy: str | None = None) -> str | None:
     """Name the one subtitle track worth asking yt-dlp for, or None.
 
     Not `--sub-langs all`: YouTube publishes an auto-translated caption track
@@ -288,7 +315,7 @@ def remote_subtitle_lang(src: str, lang: str | None = None) -> str | None:
     Preference: what --lang asked for, else the video's own language, else
     English; manual subtitles before auto-generated ones.
     """
-    info = _remote_info(src)
+    info = _remote_info(src, proxy)
     if not info:
         return None
     wanted = [lang] if lang and lang != "auto" else []
@@ -307,39 +334,41 @@ def remote_subtitle_lang(src: str, lang: str | None = None) -> str | None:
 
 
 def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from_browser: str | None = None,
-                ytdlp_args: list[str] | None = None, sub_lang: str | None = None) -> str:
+                ytdlp_args: list[str] | None = None, sub_lang: str | None = None,
+                proxy: str | None = None) -> str:
     """Download via yt-dlp (URL) or copy a local file. cookies is an optional
     Netscape-format cookie file for sites that require login (your own,
     authorised use only). ytdlp_args are raw yt-dlp options passed straight
     through (--yt-dlp-arg), for things crv has no flag of its own for: YouTube JS
     challenges whose fix changes week to week, and format selection on long
     videos. The alternative was editing the machine-wide yt-dlp config, which
-    changes behaviour for every other tool on the box (issue #12)."""
+    changes behaviour for every other tool on the box (issue #12). proxy is the
+    one HTTP proxy every request of the download goes to (process(block_private=True))."""
     dest = os.path.join(out_dir, "source.mp4")
     if src.startswith(("http://", "https://")):
         # The executable is preferred: it reads the user's yt-dlp config and owns
         # the --cookies-from-browser syntax. An isolated install (pipx / uv tool)
         # exposes only crv's own entry points, so there is no executable to find —
         # yt-dlp is still importable there, so use its Python API instead.
-        if _have("yt-dlp"):
-            base = ["yt-dlp", src, "-o", dest, "--merge-output-format", "mp4", "--no-warnings", "-q"]
+        if proxy or _have("yt-dlp"):
+            base = [src, "-o", dest, "--merge-output-format", "mp4", "--no-warnings", "-q"]
             subs = (["--write-subs", "--write-auto-subs", "--sub-langs", sub_lang]
                     if sub_lang else [])
             extra = list(ytdlp_args or [])   # last wins, same as yt-dlp on the command line
             without_subs = base + extra
             base = base + subs + extra
-            errors = [_run(base).stderr]
+            errors = [_run_ytdlp(base, proxy).stderr]
             # A caption fetch that 429s must not sink the video: Whisper is the
             # fallback, but it never saw a file because the subtitle flags rode
             # along on the cookie retries below, so every attempt failed alike.
             # Rebind base so those retries stop asking for captions too.
             if not os.path.exists(dest) and subs and _subtitle_fetch_failed(errors[-1]):
                 base = without_subs
-                errors.append(_run(base).stderr)
+                errors.append(_run_ytdlp(base, proxy).stderr)
             if not os.path.exists(dest) and cookies_from_browser:
-                errors.append(_run(base + ["--cookies-from-browser", cookies_from_browser]).stderr)
+                errors.append(_run_ytdlp(base + ["--cookies-from-browser", cookies_from_browser], proxy).stderr)
             if not os.path.exists(dest) and cookies:
-                errors.append(_run(base + ["--cookies", cookies]).stderr)
+                errors.append(_run_ytdlp(base + ["--cookies", cookies], proxy).stderr)
             # keep every attempt's message: the first one is usually the real cause,
             # while a later cookie attempt tends to fail for its own unrelated reason
             reason = "\n".join(dict.fromkeys(e.strip() for e in errors if e and e.strip()))
@@ -357,7 +386,14 @@ def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from
                 dest = hits[0]
         if not os.path.exists(dest) and "douyin.com" in src:
             # yt-dlp cannot fetch douyin anonymously; the share-page JSON can
-            if _fetch_douyin_fallback(src, dest):
+            if proxy:
+                # A proxy of its own: this one never goes by the config of yt-dlp.
+                from . import netguard
+                done = _fetch_guarded(lambda own: _fetch_douyin_fallback(src, dest, own),
+                                      netguard.upstream_proxy(reads_config=False))
+            else:
+                done = _fetch_douyin_fallback(src, dest)
+            if done:
                 return dest
         if not os.path.exists(dest):
             # Quote yt-dlp rather than guessing: 403, geo-block, "no video formats"
@@ -370,6 +406,23 @@ def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from
             raise FileNotFoundError(src)
         shutil.copy(src, dest)
     return dest
+
+
+def _fetch_guarded(fetch, upstream: str | None):
+    """fetch(proxy) with a proxy that refuses private destinations while it runs. When
+    that fails, by an exception or with False, a refusal is the reason."""
+    from . import netguard
+    with netguard.GuardProxy(upstream) as guard:
+        try:
+            done = fetch(guard.url)
+        except Exception as e:
+            # yt-dlp only knows that a request failed
+            if guard.refused:
+                raise guard.refused from e
+            raise
+        if not done and guard.refused:
+            raise guard.refused
+        return done
 
 
 def _duration(video: str, *, audio_stream: bool = False) -> float:
@@ -1714,7 +1767,8 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
             overwrite: bool = False, speakers: bool = False,
             export: str | None = None,
             start: str | float | None = None, end: str | float | None = None,
-            frame_width: int = 640, prompt: str | None = None) -> Result:
+            frame_width: int = 640, prompt: str | None = None,
+            block_private: bool = False) -> Result:
     if speakers:
         # fail fast — before any download/extraction work happens
         from .speakers import available as _speakers_available
@@ -1722,6 +1776,12 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
             raise RuntimeError(
                 "--speakers needs the optional diarization dependencies. "
                 "Install them with: pip install 'claude-real-video[speakers]'")
+    remote = src.startswith(("http://", "https://"))
+    if block_private and remote:
+        # before the output dir is cleared: a refusal must not cost the last analysis
+        from . import netguard
+        upstream = netguard.upstream_proxy(reads_config=_have("yt-dlp"))
+        netguard.check_url(src, upstream)
     # 2026-07-10 (codex review): a reused output dir mixed frames/audio from the
     # previous video into the new result. Refuse dirty dirs unless --overwrite,
     # and on overwrite remove every artifact we own before running.
@@ -1731,10 +1791,13 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
     # more accurate than re-transcribing, and until now only a local file could
     # supply them — a URL always fell through to Whisper even when the platform
     # had a transcript sitting right there.
-    sub_lang = (remote_subtitle_lang(src, lang)
-                if do_transcribe and src.startswith(("http://", "https://")) else None)
-    video = fetch_video(src, out_dir, cookies=cookies, cookies_from_browser=cookies_from_browser,
-                        ytdlp_args=ytdlp_args, sub_lang=sub_lang)
+    def _fetch(proxy: str | None = None) -> str:
+        sub_lang = (remote_subtitle_lang(src, lang, proxy)
+                    if do_transcribe and remote else None)
+        return fetch_video(src, out_dir, cookies=cookies, cookies_from_browser=cookies_from_browser,
+                           ytdlp_args=ytdlp_args, sub_lang=sub_lang, proxy=proxy)
+
+    video = _fetch_guarded(_fetch, upstream) if block_private and remote else _fetch()
     duration = _duration(video)
     dur = int(duration)  # preserve whole seconds in Result and the manifest
     start = parse_timecode(start)

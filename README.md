@@ -396,6 +396,44 @@ Verified end-to-end on Claude Code (the model described a test video's frames
 correctly through the tool). Claude Desktop and Cursor speak the same MCP
 stdio protocol — config above; open an issue if anything misbehaves.
 
+### Private addresses
+
+By default `watch_video` does not download from this machine or a private network. It
+looks up the host of an http or https URL and refuses the URL if an address of that
+host is private. The http and https requests that follow during the download, such as
+redirects, embedded players and playlist segments, go through the same check.
+
+To watch videos from your own network, turn the check off when the server starts:
+
+```json
+{ "mcpServers": { "crv": { "command": "crv-mcp", "env": { "CRV_MCP_ALLOW_PRIVATE_IPS": "1" } } } }
+```
+
+The `crv` command, `crv-web` and the Python API work as they did before.
+
+**If you use a proxy:** as with yt-dlp itself, `--proxy` in your yt-dlp config comes
+first, then the `*_proxy` environment variables or the system settings.
+
+- An `http://` proxy keeps working. crv looks the host up on this machine and then asks
+  the proxy for the address it checked, not for the name. A host that this machine
+  cannot look up is refused. If hosts only resolve correctly behind your proxy, turn
+  the check off.
+- With a SOCKS or `https://` proxy the download is refused, because the check does not
+  work through one. Use an `http://` proxy instead, or turn the check off. A SOCKS proxy
+  that is only set in the macOS system settings is ignored, because yt-dlp never uses it.
+- If crv cannot find out which proxy your yt-dlp config names, for example because of a
+  mistake in that file, the download is refused as well.
+
+**Known limits while the check is on:**
+
+- Live sites that need a websocket fail.
+- `NO_PROXY` exceptions do not apply. Neither do `--geo-verification-proxy`,
+  `--source-address`, `--force-ipv4` and `--force-ipv6` in your yt-dlp config.
+- Behind a proxy that only opens tunnels to port 443, plain `http://` URLs are refused,
+  because crv needs a tunnel to hold on to the address it checked. `https://` URLs work.
+- Streams that are not http or https, such as RTMP, are not checked.
+- Local files are not checked. On Windows that includes network paths (`\\server\share`).
+
 ## Use it from Python
 
 ```python

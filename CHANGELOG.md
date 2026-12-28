@@ -1,3 +1,26 @@
+## 2.1.1 — unreleased
+
+- **MCP `watch_video` refuses private addresses by default.** An http or https URL
+  whose host resolves to this machine or a private network is not downloaded. The
+  http and https requests that follow during a download, such as redirects, embedded
+  players and playlist segments, go through the same check.
+- To watch videos from your own network, start the server with
+  `CRV_MCP_ALLOW_PRIVATE_IPS=1`. The refusal message says so as well.
+- An `http://` proxy keeps working: it is asked for the address that was checked. With
+  a SOCKS or `https://` proxy `watch_video` refuses to download and says what to
+  change, because the check does not work through one. Behind a proxy that only opens
+  tunnels to port 443 it refuses plain `http://` URLs.
+- When a download fails because of the video or the site (private, login required, not
+  in your country, HTTP 403 or 404, unsupported URL and the like), `watch_video` tells the
+  client so in the words of yt-dlp. Any other reason may quote settings of the machine, so
+  the client is only told that the full message is in the log of the server (stderr). With
+  MCP SDK 2.1 or later all it said was "Error executing tool watch_video".
+- Known limits while the check is on: live sites that need a websocket fail,
+  `NO_PROXY` exceptions do not apply, and streams that are not http or https, such as
+  RTMP, are not checked. The README lists all of them.
+- The `crv` CLI, `crv-web` and the Python API behave as before. In Python,
+  `process(..., block_private=True)` turns the same check on.
+
 ## 2.1.0 — 2026-12-13
 
 - MCP `watch_video` accepts a `prompt` vocabulary hint for Whisper, just like

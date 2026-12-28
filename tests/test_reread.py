@@ -291,6 +291,7 @@ def test_mcp_evicted_download_and_rewatch(server, movie, monkeypatch):
         return shutil.copy(movie, folder / "source.webm")
 
     monkeypatch.setattr(core, "fetch_video", download)
+    monkeypatch.setattr("claude_real_video.netguard._getaddrinfo", Mock(side_effect=OSError("no DNS here")))
     server.watch_video(url, transcribe=False)
     assert _call(server, "read_video", source=url, start=0, end=1)[2].type == "image"
 
