@@ -170,7 +170,7 @@ Real run on a 3-minute 640x360 video (benchmark/jfk-rice.mp4), Mac mini M4, loca
 
 ## Why not just sample frames?
 
-Most "let an LLM watch a video" scripts (and Gemini's own pipeline) grab frames
+Most "let an LLM watch a video" scripts (and Gemini's static mode) grab frames
 at a **fixed interval** — e.g. one per second. That over-samples a static
 screencast and under-samples a fast-cut reel. `claude-real-video` is smarter:
 
