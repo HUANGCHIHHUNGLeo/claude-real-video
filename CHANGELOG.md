@@ -1,4 +1,4 @@
-## 2.1.1 — unreleased
+## 2.1.1 — 2026-12-29
 
 - **MCP `watch_video` refuses private addresses by default.** An http or https URL
   whose host resolves to this machine or a private network is not downloaded. The
