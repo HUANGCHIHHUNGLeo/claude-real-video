@@ -1,9 +1,30 @@
+## 2.1.2 — unreleased
+
+- **Security: closes gaps in the private address check of 2.1.1.** Update if you run
+  `crv-mcp`. yt-dlp leaves some downloads to another program, for example live streams to
+  ffmpeg. A page or a playlist could send that program to an address on this machine or in
+  your network, or have it read a video file on this machine. While the check is on, only
+  yt-dlp itself downloads now.
+- Options in your yt-dlp config could lead around the check too. Some no longer apply, such
+  as `--downloader`. And `watch_video` refuses to download when it cannot read your yt-dlp
+  config, or when that has something in it that does not go with the check, such as
+  `--enable-file-urls`, `--batch-file`, `--load-info-json`, a URL, or a `--` on its own.
+- New limits while the check is on: most live streams, RTMP and YouTube clips do not
+  download, because crv cannot check where the other program connects. yt-dlp does not try
+  formats out before it picks one. On Windows crv uses the yt-dlp package it was installed
+  with, not the `yt-dlp` on PATH. The README says more about these.
+- Two `watch_video` calls at the same time could make the log of the server (stderr) go
+  silent. They no longer do.
+- The `crv` CLI, `crv-web` and the Python API behave as before. With
+  `process(..., block_private=True)` all of the above applies in Python too, and
+  `ytdlp_args` that do not go with the check raise a `ValueError`.
+
 ## 2.1.1 — 2026-12-29
 
 - **MCP `watch_video` refuses private addresses by default.** An http or https URL
-  whose host resolves to this machine or a private network is not downloaded. The
-  http and https requests that follow during a download, such as redirects, embedded
-  players and playlist segments, go through the same check.
+  whose host has a loopback or private network address is not downloaded. The http and
+  https requests that follow during a download, such as redirects, embedded players and
+  playlist segments, go through the same check.
 - To watch videos from your own network, start the server with
   `CRV_MCP_ALLOW_PRIVATE_IPS=1`. The refusal message says so as well.
 - An `http://` proxy keeps working: it is asked for the address that was checked. With
@@ -13,11 +34,12 @@
 - When a download fails because of the video or the site (private, login required, not
   in your country, HTTP 403 or 404, unsupported URL and the like), `watch_video` tells the
   client so in the words of yt-dlp. Any other reason may quote settings of the machine, so
-  the client is only told that the full message is in the log of the server (stderr). With
-  MCP SDK 2.1 or later all it said was "Error executing tool watch_video".
-- Known limits while the check is on: live sites that need a websocket fail,
-  `NO_PROXY` exceptions do not apply, and streams that are not http or https, such as
-  RTMP, are not checked. The README lists all of them.
+  the client is only told to look in the log of the server (stderr), which has the end of
+  the message. With MCP SDK 2.1 or later all it said was "Error executing tool watch_video".
+- Known limits while the check is on: live sites that need a websocket fail, and
+  `NO_PROXY` exceptions do not apply. When yt-dlp leaves a download to another program,
+  such as a live stream to ffmpeg, at most the http and https requests of that program
+  are checked (see 2.1.2).
 - The `crv` CLI, `crv-web` and the Python API behave as before. In Python,
   `process(..., block_private=True)` turns the same check on.
 

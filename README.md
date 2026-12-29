@@ -398,10 +398,10 @@ stdio protocol — config above; open an issue if anything misbehaves.
 
 ### Private addresses
 
-By default `watch_video` does not download from this machine or a private network. It
-looks up the host of an http or https URL and refuses the URL if an address of that
-host is private. The http and https requests that follow during the download, such as
-redirects, embedded players and playlist segments, go through the same check.
+By default `watch_video` does not download from hosts with a loopback or private network
+address. It looks up the host of an http or https URL and refuses the URL if one of its
+addresses is private. The http and https requests that follow during the download, such
+as redirects, embedded players and playlist segments, go through the same check.
 
 To watch videos from your own network, turn the check off when the server starts:
 
@@ -412,26 +412,50 @@ To watch videos from your own network, turn the check off when the server starts
 The `crv` command, `crv-web` and the Python API work as they did before.
 
 **If you use a proxy:** as with yt-dlp itself, `--proxy` in your yt-dlp config comes
-first, then the `*_proxy` environment variables or the system settings.
+first, then the `*_proxy` environment variables or the system settings. The config does
+not count when there is no `yt-dlp` command on PATH, nor for the fallback that crv has
+for Douyin.
 
 - An `http://` proxy keeps working. crv looks the host up on this machine and then asks
   the proxy for the address it checked, not for the name. A host that this machine
   cannot look up is refused. If hosts only resolve correctly behind your proxy, turn
   the check off.
+- yt-dlp gets one proxy for everything it does. If you have different ones for http and
+  https, that is the one for https.
 - With a SOCKS or `https://` proxy the download is refused, because the check does not
   work through one. Use an `http://` proxy instead, or turn the check off. A SOCKS proxy
   that is only set in the macOS system settings is ignored, because yt-dlp never uses it.
-- If crv cannot find out which proxy your yt-dlp config names, for example because of a
-  mistake in that file, the download is refused as well.
+- If crv cannot read your yt-dlp config, the download is refused as well. There may be a
+  mistake in it, or an option that is newer than the yt-dlp package crv was installed with.
 
 **Known limits while the check is on:**
 
+- What yt-dlp leaves to another program does not download, because crv cannot check where
+  that program connects. That goes for most live streams, RTMP, a few encrypted streams,
+  YouTube clips, and all downloads with `--download-sections` in your yt-dlp config.
+  Instead of a clip, use the URL of the full video.
+- Some options in your yt-dlp config do not go with the check: `--enable-file-urls`,
+  `--batch-file`, `--load-info-json`, a URL, or a `--` on its own. Neither does a
+  `Ytdl-Request-Proxy` header or an `--alias` for `ignore-config`. With one of them every
+  download is refused.
+- On Windows crv does not use the `yt-dlp` on PATH, because it cannot keep that one from
+  starting `rtmpdump`. It uses the yt-dlp package it was installed with, so that is the one
+  to update when a site stops working. Your yt-dlp config still counts, except for the
+  `yt-dlp.conf` that Scoop keeps beside its yt-dlp. Put those options in
+  `%APPDATA%\yt-dlp\config` instead.
+- yt-dlp does not try formats out before it picks one. Without the check it does so for
+  some, for example on YouTube when a video is less than about two days old. If it picks
+  one that does not work, the download fails.
 - Live sites that need a websocket fail.
-- `NO_PROXY` exceptions do not apply. Neither do `--geo-verification-proxy`,
-  `--source-address`, `--force-ipv4` and `--force-ipv6` in your yt-dlp config.
+- `NO_PROXY` exceptions do not apply. Neither do `--downloader`, `--check-formats`,
+  `--geo-verification-proxy`, `--source-address`, `--force-ipv4` and `--force-ipv6` in
+  your yt-dlp config.
 - Behind a proxy that only opens tunnels to port 443, plain `http://` URLs are refused,
   because crv needs a tunnel to hold on to the address it checked. `https://` URLs work.
-- Streams that are not http or https, such as RTMP, are not checked.
+- crv goes by the range an address is in. A public address of this machine or of a device
+  in your network, which is common with IPv6, is not refused. Neither is 198.18.0.0/15,
+  from which proxy tools in fake-IP mode take an address for every name: only the tool
+  knows where that leads.
 - Local files are not checked. On Windows that includes network paths (`\\server\share`).
 
 ## Use it from Python

@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -28,27 +29,60 @@ def _run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Comple
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env)
 
 
-def _run_ytdlp(args: list[str], proxy: str | None = None) -> subprocess.CompletedProcess:
-    """Run yt-dlp as a program. With a proxy, everything it does has to go there:
-    the proxy options come last, where they beat the config file and the caller's own,
-    and without the executable the module is run as a program too, because the
+def _checked_command(args: list[str], proxy: str, src: str) -> list[str]:
+    """The command for a yt-dlp that has to send everything it does to proxy: the options for
+    that come last, where they beat the config file and the caller's own, and yt-dlp leaves no
+    download to another program. Refused when the config gets in the way of that, and a
+    ValueError when the caller's own options do."""
+    from . import netguard
+    # --force-ipv4 is only about reaching the proxy on 127.0.0.1, which a config with
+    # --force-ipv6 or --source-address rules out. How the proxy connects is up to it.
+    # Some requests go to the --geo-verification-proxy instead, if there is one.
+    # A --downloader in the config (curl, aria2c) is a program that takes more options from there
+    # and from a config of its own, after the proxy that yt-dlp gives it. So yt-dlp downloads
+    # itself; a downloader for one protocol would win over the first setting. What it cannot do
+    # goes to ffmpeg all the same: live streams, some encrypted ones, and RTMP, for which it
+    # would start rtmpdump. A playlist can send ffmpeg to tcp://, httpproxy:// or file://, all
+    # of them past the proxy, so it may not open anything, and stops at the first input.
+    # When yt-dlp tries a format out, it goes by none of that, so it must not, not even where
+    # the extractor asks for it (YouTube, TikTok). It may then pick one that turns out to be broken.
+    last = ["--downloader", "native", "--downloader", "http,ftp,m3u8,dash:native",
+            "--downloader", "rtmp:ffmpeg", "--downloader-args", "ffmpeg_i1:-protocol_whitelist none",
+            "--no-check-formats", "--force-ipv4", "--proxy", proxy, "--geo-verification-proxy", proxy]
+    args = [*args, *last]
+    netguard.check_ytdlp_args(args, [src, *last])
+    executable = _have("yt-dlp")   # without it a download has never read a config
+    reads_config = executable and not netguard._parse(args)[0].ignoreconfig   # the caller's own option
+    args = netguard.with_config(args) if reads_config else ["--ignore-config", *args]
+    if executable and os.name == "posix":
+        return ["yt-dlp", *args]
+    # On Windows the executable cannot be kept from rtmpdump: _run_ytdlp() has nothing to put in its
+    # place, and a program looks in the folder of its own file before PATH. The module can. Here it
+    # gives RTMPE:// in capitals, which --downloader has no name for, to ffmpeg like the rest of RTMP.
+    # Not "-m yt_dlp": that imports from the current directory first, and an MCP server is usually
+    # started in the user's project folder.
+    return [sys.executable, "-c", "import sys; sys.path[:] = filter(None, sys.path); import yt_dlp; "
+                                  "from yt_dlp.downloader import PROTOCOL_MAP, FFmpegFD; "
+                                  "PROTOCOL_MAP.update(rtmp=FFmpegFD, rtmpe=FFmpegFD); yt_dlp.main()", *args]
+
+
+def _run_ytdlp(args: list[str], proxy: str | None = None, src: str = "") -> subprocess.CompletedProcess:
+    """Run yt-dlp as a program. With a proxy, everything it does has to go there, and src is the
+    one URL in args. Without the executable the module is then run as a program too, because the
     Python API would share this process's environment."""
     if not proxy:
         return _run(["yt-dlp", *args])
     from . import netguard
-    env = netguard.child_env(proxy)
-    exe = ["yt-dlp"]
-    if not _have("yt-dlp"):
-        # not "-m yt_dlp": that imports from the current directory first, and an MCP
-        # server is usually started in the user's project folder. --ignore-config, because
-        # without the executable a download has never read one.
-        exe = [sys.executable, "-c", "import sys; sys.path[:] = filter(None, sys.path); "
-                                     "import yt_dlp; yt_dlp.main()", "--ignore-config"]
-    # --force-ipv4 is only about reaching the proxy on 127.0.0.1, which a config with
-    # --force-ipv6 or --source-address rules out. How the proxy connects is up to it.
-    # Some requests go to the --geo-verification-proxy instead, if there is one.
-    return _run([*exe, *args, "--force-ipv4", "--proxy", proxy, "--geo-verification-proxy", proxy],
-                env=env)
+    cmd, env = _checked_command(args, proxy, src), netguard.child_env(proxy)
+    if os.name != "posix":   # always the module there, which starts none of the programs below
+        return _run(cmd, env=env)
+    # Some protocols have no name for --downloader, and yt-dlp has another program for them: rtmpdump
+    # for RTMPE:// in capitals, and up to 2026.06.09 mplayer or mpv for rtsp:// and mms://. So these
+    # names have to stand for a program that does nothing.
+    with tempfile.TemporaryDirectory() as folder:
+        for name in filter(shutil.which, ("rtmpdump", "mplayer", "mpv")):
+            os.symlink(shutil.which("false") or "/usr/bin/false", os.path.join(folder, name))
+        return _run(cmd, env={**env, "PATH": os.pathsep.join([folder, env.get("PATH", os.defpath)])})
 
 
 
@@ -288,7 +322,7 @@ def _remote_info(src: str, proxy: str | None = None) -> dict | None:
     if proxy or _have("yt-dlp"):
         try:
             return json.loads(_run_ytdlp(["-J", "--skip-download",
-                                          "--no-warnings", src], proxy).stdout)
+                                          "--no-warnings", src], proxy, src).stdout)
         except (json.JSONDecodeError, ValueError, TypeError):
             return None
     try:
@@ -357,18 +391,18 @@ def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from
             extra = list(ytdlp_args or [])   # last wins, same as yt-dlp on the command line
             without_subs = base + extra
             base = base + subs + extra
-            errors = [_run_ytdlp(base, proxy).stderr]
+            errors = [_run_ytdlp(base, proxy, src).stderr]
             # A caption fetch that 429s must not sink the video: Whisper is the
             # fallback, but it never saw a file because the subtitle flags rode
             # along on the cookie retries below, so every attempt failed alike.
             # Rebind base so those retries stop asking for captions too.
             if not os.path.exists(dest) and subs and _subtitle_fetch_failed(errors[-1]):
                 base = without_subs
-                errors.append(_run_ytdlp(base, proxy).stderr)
+                errors.append(_run_ytdlp(base, proxy, src).stderr)
             if not os.path.exists(dest) and cookies_from_browser:
-                errors.append(_run_ytdlp(base + ["--cookies-from-browser", cookies_from_browser], proxy).stderr)
+                errors.append(_run_ytdlp(base + ["--cookies-from-browser", cookies_from_browser], proxy, src).stderr)
             if not os.path.exists(dest) and cookies:
-                errors.append(_run_ytdlp(base + ["--cookies", cookies], proxy).stderr)
+                errors.append(_run_ytdlp(base + ["--cookies", cookies], proxy, src).stderr)
             # keep every attempt's message: the first one is usually the real cause,
             # while a later cookie attempt tends to fail for its own unrelated reason
             reason = "\n".join(dict.fromkeys(e.strip() for e in errors if e and e.strip()))
@@ -396,6 +430,11 @@ def fetch_video(src: str, out_dir: str, cookies: str | None = None, cookies_from
             if done:
                 return dest
         if not os.path.exists(dest):
+            if proxy and "ffmpeg exited with code" in reason:   # it may not open anything: _checked_command()
+                from . import netguard
+                raise netguard.Refused("yt-dlp leaves this download to ffmpeg, as it does with live streams, RTMP, "
+                                       "YouTube clips and --download-sections in its config, and crv cannot check "
+                                       "where ffmpeg connects. To turn the check off,")
             # Quote yt-dlp rather than guessing: 403, geo-block, "no video formats"
             # and members-only all land here, and only one of them is about cookies.
             raise RuntimeError("Download failed." + (f"\nyt-dlp said:\n{reason[-800:]}" if reason
@@ -1781,6 +1820,8 @@ def process(src: str, out_dir: str, *, scene: float = 0.30, fps_floor: float = 1
         # before the output dir is cleared: a refusal must not cost the last analysis
         from . import netguard
         upstream = netguard.upstream_proxy(reads_config=_have("yt-dlp"))
+        # what it refuses does not depend on the proxy
+        _checked_command([src, *(ytdlp_args or [])], "http://127.0.0.1", src)
         netguard.check_url(src, upstream)
     # 2026-07-10 (codex review): a reused output dir mixed frames/audio from the
     # previous video into the new result. Refuse dirty dirs unless --overwrite,

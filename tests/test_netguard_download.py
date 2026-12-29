@@ -1,11 +1,12 @@
 """Downloads with block_private=True, end to end through the real yt-dlp.
 
 yt-dlp runs as its own process and talks to a GuardProxy in this one, so the table
-that answers instead of DNS covers everything yt-dlp and its ffmpeg ask for. What
-must stay out of reach is a real listener on this machine that notes every
-connection: "refused" always means that it saw none.
+that answers instead of DNS covers everything it asks for. What must stay out of
+reach is a real listener on this machine that notes every connection, also those
+that another program makes: "refused" always means that it saw none.
 """
 import asyncio
+import importlib.util
 import json
 import os
 import shlex
@@ -13,6 +14,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 
 import pytest
@@ -126,9 +129,10 @@ def proxies(monkeypatch):
 
 
 def _assert_refused(url, out, internal, **options):
-    with pytest.raises(netguard.Refused) as refusal:
+    with pytest.raises((netguard.Refused, RuntimeError)) as refusal:
         core.process(url, str(out), block_private=True, **{"do_transcribe": False, **options})
-    assert internal.requests == []
+    assert internal.requests == []   # comes first: a download that fails may have connected before that
+    assert isinstance(refusal.value, netguard.Refused), refusal.value
     assert "CRV_MCP_ALLOW_PRIVATE_IPS" in str(refusal.value)
     return refusal.value
 
@@ -238,21 +242,29 @@ def test_page_that_names_a_private_address(net, public, internal, tmp_path, page
     assert public.requests
 
 
-def _playlist(*urls):
-    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:2", "#EXT-X-MEDIA-SEQUENCE:0"]
+HLS = "application/vnd.apple.mpegurl"
+
+
+def _playlist(*urls, tags=(), end=("#EXT-X-ENDLIST",)):
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:2", "#EXT-X-MEDIA-SEQUENCE:0", *tags]
     for url in urls:
         lines += ["#EXTINF:2.0,", url]
-    return _reply("\n".join([*lines, "#EXT-X-ENDLIST", ""]), "application/vnd.apple.mpegurl")
+    return _reply("\n".join([*lines, *end, ""]), HLS)
+
+
+# yt-dlp cannot decrypt this kind and leaves the whole playlist to ffmpeg.
+FOR_FFMPEG = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="http://public.test/key"'
 
 
 @pytest.mark.parametrize("downloader", ["native", "ffmpeg"])
 def test_playlist_with_private_segments(net, public, internal, tmp_path, downloader):
-    """yt-dlp hands some playlists to ffmpeg, which opens its own connections."""
+    """yt-dlp hands some playlists to ffmpeg, which would open connections of its own."""
     if downloader == "ffmpeg":
         _need_ffmpeg()
-    public.pages = {"/v.m3u8": _playlist(*(f"http://127.0.0.1:{internal.port}/{n}.ts" for n in range(2)))}
-    _assert_refused("http://public.test/v.m3u8", tmp_path / "out", internal,
-                    ytdlp_args=["--downloader", downloader])
+    public.pages = {"/v.m3u8": _playlist(*(f"http://127.0.0.1:{internal.port}/{n}.ts" for n in range(2)),
+                                         tags=[FOR_FFMPEG] if downloader == "ffmpeg" else []),
+                    "/key": _reply(b"k" * 16)}
+    _assert_refused("http://public.test/v.m3u8", tmp_path / "out", internal)
     assert public.requests
 
 
@@ -271,15 +283,412 @@ def test_proxy_exceptions_in_the_environment_do_not_apply(net, public, internal,
                                                           through, variable, value):
     monkeypatch.setenv(variable, value)
     target = f"http://127.0.0.1:{internal.port}/x.ts"   # ffmpeg opens known extensions only
-    public.pages = {"/v.m3u8": _playlist(target), "/v": _redirect(target),
-                    "/v?from=v.douyin.com": _redirect(target)}
-    options = {}
+    public.pages = {"/v.m3u8": _playlist(target, tags=[FOR_FFMPEG]), "/key": _reply(b"k" * 16),
+                    "/v": _redirect(target), "/v?from=v.douyin.com": _redirect(target)}
     if through == "ffmpeg":
         _need_ffmpeg()
-        options = {"ytdlp_args": ["--downloader", "ffmpeg"]}
     path = {"yt-dlp": "/v", "ffmpeg": "/v.m3u8", "douyin": "/v?from=v.douyin.com"}[through]
-    _assert_refused(f"http://public.test{path}", tmp_path / "out", internal, **options)
+    _assert_refused(f"http://public.test{path}", tmp_path / "out", internal)
     assert public.requests
+
+
+# --- only yt-dlp itself downloads -------------------------------------------
+
+@pytest.mark.parametrize("where", ["config", "ytdlp_args"])
+@pytest.mark.parametrize("options,curlrc", [
+    (["--downloader", "curl", "--downloader-args", "curl:--noproxy '*'"], ""),
+    (["--downloader", "http:curl", "--downloader-args", "--noproxy '*'"], ""),
+    (["--downloader", "curl"], 'noproxy = "*"'),
+], ids=["options for curl", "a downloader for http only", "curl's own config"])
+def test_a_downloader_of_the_user_cannot_go_around_the_proxy(net, public, internal, ytdlp_config, tmp_path,
+                                                             monkeypatch, options, curlrc, where):
+    """What it is told there comes after the proxy that yt-dlp tells it to use."""
+    if where == "config":
+        _need_ytdlp()
+    if not shutil.which("curl"):
+        pytest.skip("curl not installed")
+    monkeypatch.setenv("CURL_HOME", str(tmp_path))
+    (tmp_path / ".curlrc").write_text(curlrc, encoding="utf-8")
+    ytdlp_config(shlex.join(options) if where == "config" else "")
+    public.pages = {"/v": _reply("<html><head><title>t</title></head><body>"
+                                 f'<video src="http://127.0.0.1:{internal.port}/v.mp4"></video></body></html>')}
+    _assert_refused("http://public.test/v", tmp_path / "out", internal,
+                    ytdlp_args=options if where == "ytdlp_args" else None)
+    assert public.requests
+
+
+@pytest.mark.parametrize("key", ["ffmpeg_i", "ffmpeg_i1"])
+def test_options_for_ffmpeg_in_the_config_cannot_replace_the_proxy(net, public, internal, ytdlp_config, tmp_path,
+                                                                   key):
+    _need_ffmpeg()
+    _need_ytdlp()
+    ytdlp_config(f'--downloader-args "{key}:-http_proxy http://127.0.0.1:{internal.port}"')
+    public.pages = {"/v.m3u8": _playlist("http://public.test/0.ts", tags=[FOR_FFMPEG]),
+                    "/key": _reply(b"k" * 16), "/0.ts": _reply(VIDEO, "video/mp2t")}
+    with pytest.raises((RuntimeError, netguard.Refused)):
+        core.process("http://public.test/v.m3u8", str(tmp_path / "out"), do_transcribe=False, block_private=True)
+    assert public.requests and internal.requests == []
+
+
+def _live(best):
+    """The pages of a live stream. A playlist without an end is one, and yt-dlp takes the best of the
+    playlists that the first one names. ffmpeg gets it, whatever yt-dlp is told about downloaders."""
+    return {"/v.m3u8": _reply("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=160x120\nlow.m3u8\n"
+                              f"#EXT-X-STREAM-INF:BANDWIDTH=9000,RESOLUTION=1920x1080\n{best}\n", HLS),
+            "/low.m3u8": _playlist("http://public.test/0.ts", end=())}
+
+
+@pytest.mark.parametrize("executable", [True, False])
+@pytest.mark.parametrize("best", ["rtmp://127.0.0.1:{}/app/x", "tcp://127.0.0.1:{}", "httpproxy://127.0.0.1:{}/x"])
+def test_live_stream_over_another_protocol(net, public, internal, tmp_path, monkeypatch, best, executable):
+    """ffmpeg would connect to these directly."""
+    _need_ffmpeg()
+    have = core._have
+    monkeypatch.setattr(core, "_have", lambda tool: have(tool) and (executable or tool != "yt-dlp"))
+    public.pages = _live(best.format(internal.port))
+    refusal = _assert_refused("http://public.test/v.m3u8", tmp_path / "out", internal)
+    assert "yt-dlp leaves this download to ffmpeg" in str(refusal)
+
+
+def test_live_stream_with_nothing_private_in_it(net, public, internal, tmp_path):
+    """Refused all the same: nobody but ffmpeg knows where it connects, and that can change on the way."""
+    _need_ffmpeg()
+    public.pages = _live("low.m3u8")
+    refusal = _assert_refused("http://public.test/v.m3u8", tmp_path / "out", internal)
+    assert "live streams" in str(refusal)
+
+
+@pytest.mark.parametrize("asked_for_by", ["the site", "the config", "ytdlp_args"])
+def test_part_of_a_video(net, public, internal, ytdlp_config, site, tmp_path, asked_for_by):
+    """yt-dlp lets ffmpeg cut it out on the way down. The extractor for YouTube clips asks for that."""
+    _need_ffmpeg()
+    section = "'section_start': 0, 'section_end': 1" if asked_for_by == "the site" else ""
+    site(f"return {{'id': 'v', 'title': 'v', 'url': 'http://public.test/v.mp4', 'ext': 'mp4', {section}}}")
+    if asked_for_by == "the config":
+        _need_ytdlp()
+        ytdlp_config("--download-sections '*0-1'")
+    public.pages = {"/v.mp4": _reply(VIDEO, "video/mp4")}
+    refusal = _assert_refused("http://public.test/site", tmp_path / "out", internal,
+                              ytdlp_args=["--download-sections", "*0-1"] if asked_for_by == "ytdlp_args" else None)
+    assert "YouTube clips and --download-sections in its config" in str(refusal)
+
+
+def test_live_stream_that_is_a_file_on_this_machine(net, public, internal, clip, tmp_path):
+    """ffmpeg would read it, and the frames would show what is in it."""
+    public.pages = _live((tmp_path / "clip.mp4").as_uri())
+    _assert_refused("http://public.test/v.m3u8", tmp_path / "out", internal)
+
+
+@pytest.mark.parametrize("config", ["", "--check-formats", "--check-all-formats"])
+def test_playlist_for_ffmpeg_with_a_segment_over_another_protocol(net, public, internal, ytdlp_config, tmp_path,
+                                                                  config):
+    """The playlist itself comes from a public address over http. With --check-formats yt-dlp would try it
+    out before it downloads, and forget for that what it was told about downloaders."""
+    _need_ffmpeg()
+    if config:
+        _need_ytdlp()
+    ytdlp_config(config)
+    public.pages = {"/v.m3u8": _playlist(f"httpproxy://127.0.0.1:{internal.port}/0.ts", tags=[FOR_FFMPEG]),
+                    "/key": _reply(b"k" * 16)}
+    _assert_refused("http://public.test/v.m3u8", tmp_path / "out", internal)
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    """Gives yt-dlp an extractor for http://public.test/site. Call it with the lines of that."""
+    plugin = tmp_path / "plugins" / "yt_dlp_plugins" / "extractor" / "crvtest.py"
+    plugin.parent.mkdir(parents=True)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "plugins"))
+    return lambda *body: plugin.write_text("\n        ".join([
+        "from yt_dlp.extractor.common import InfoExtractor\n\n\n"
+        "class CrvTestIE(InfoExtractor):\n"
+        "    _VALID_URL = r'http://public\\.test/site'\n\n"
+        "    def _real_extract(self, url):", *body]), encoding="utf-8")
+
+
+@pytest.mark.parametrize("executable", [True, False])
+def test_format_that_the_site_wants_tried_out(net, public, internal, site, tmp_path, monkeypatch, executable):
+    """The extractors for YouTube, TikTok and a few others can ask for that. No config is needed for it."""
+    _need_ffmpeg()
+    have = core._have
+    monkeypatch.setattr(core, "_have", lambda tool: have(tool) and (executable or tool != "yt-dlp"))
+    site("return {'id': 'v', 'title': 'v', 'formats': [{'url': 'http://public.test/v.m3u8', 'ext': 'mp4', "
+         "'protocol': 'm3u8_native', '__needs_testing': True}]}")
+    public.pages = {"/v.m3u8": _playlist(f"httpproxy://127.0.0.1:{internal.port}/0.ts", tags=[FOR_FFMPEG]),
+                    "/key": _reply(b"k" * 16)}
+    _assert_refused("http://public.test/site", tmp_path / "out", internal)
+
+
+@pytest.fixture
+def rtmpdump(tmp_path, monkeypatch):
+    """A program of that name on PATH, and the file that is there once it was started."""
+    if os.name == "nt":
+        pytest.skip("a script cannot be a program there")
+    folder = tmp_path / "rtmpdump"
+    folder.mkdir()
+    program = folder / "rtmpdump"
+    program.write_text(f"#!/bin/sh\n: > {shlex.quote(str(folder / 'started'))}\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    return folder / "started"
+
+
+@pytest.mark.parametrize("scheme", ["rtmp", "rtmpe", "RTMPE"])   # capitals make it another protocol to yt-dlp
+@pytest.mark.parametrize("where", ["page", "page, no ffmpeg", "subtitles", "second choice"])
+def test_rtmp_is_not_left_to_rtmpdump(net, public, ytdlp_config, tmp_path, monkeypatch, rtmpdump, where, scheme):
+    if where == "page, no ffmpeg":
+        monkeypatch.setenv("PATH", str(rtmpdump.parent))   # what yt-dlp cannot give to ffmpeg goes to rtmpdump
+    else:
+        _need_ffmpeg()
+    url = f"{scheme}://127.0.0.1:1/app/x"
+    page = "<html><head><title>t</title></head><body><video>{}</video></body></html>"
+    if where.startswith("page"):
+        public.pages = {"/v": _reply(page.format(f'<source src="{url}.flv">'))}
+    elif where == "subtitles":
+        public.pages = {"/v": _reply('#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="e",LANGUAGE="en",'
+                                     f'URI="{url}.vtt"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES="s"\nlow.m3u8\n', HLS),
+                        "/low.m3u8": _playlist("http://public.test/0.ts"), "/0.ts": _reply(VIDEO, "video/mp2t")}
+    else:
+        _need_ytdlp()
+        ytdlp_config("--check-formats")   # by itself yt-dlp would find the first one gone and take the other
+        public.pages = {"/v": _reply(page.format(f'<source src="gone.mp4"><source src="{url}.flv">')),
+                        "/gone.mp4": _reply(status="404 Not Found")}
+    with pytest.raises((RuntimeError, netguard.Refused)) as failure:
+        core.process("http://public.test/v", str(tmp_path / "out"), do_transcribe=where == "subtitles",
+                     block_private=True)
+    assert public.requests and not rtmpdump.exists()
+    if where == "page" and scheme != "RTMPE":
+        assert "yt-dlp leaves this download to ffmpeg" in str(failure.value)
+
+
+@pytest.mark.parametrize("executable", [True, False])
+def test_rtmpdump_where_nothing_can_stand_in_for_it(net, public, ytdlp_config, tmp_path, monkeypatch, rtmpdump,
+                                                    executable):
+    """On Windows only an .exe could, and a program there also finds one in the folder of its own file, which
+    does not have to be on PATH. The config still counts when there is a yt-dlp that reads it."""
+    _need_ffmpeg()
+    if executable:
+        _need_ytdlp()
+    which, not_on_path = shutil.which, ["rtmpdump"] if executable else ["rtmpdump", "yt-dlp"]
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs:
+                        None if name in not_on_path else which(name, *args, **kwargs))
+    ytdlp_config("--user-agent from-config")
+    url = "http://public.test/v"
+    public.pages = {"/v": _reply("<html><head><title>t</title></head><body><video>"
+                                 '<source src="RTMPE://127.0.0.1:1/app/x.flv"></video></body></html>')}
+    with netguard.GuardProxy() as proxy, monkeypatch.context() as windows:
+        windows.setattr(core.os, "name", "nt")
+        done = core._run_ytdlp([url, "-o", str(tmp_path / "v")], proxy.url, url)
+    assert public.requests and not rtmpdump.exists()
+    assert "ffmpeg exited with code" in done.stderr   # which fetch_video() has an answer for
+    assert all((b"User-Agent: from-config" in request) == executable for request in public.requests)
+
+
+@pytest.mark.parametrize("player", ["mplayer", "mpv"])
+def test_older_versions_do_not_get_to_a_player_either(net, rtmpdump, monkeypatch, player):
+    """Up to 2026.06.09, yt-dlp leaves rtsp:// and mms:// to one of these. Here it is only asked what
+    would run under that name, because the version that the tests run with may know neither protocol."""
+    rtmpdump.with_name("rtmpdump").rename(rtmpdump.with_name(player))
+    found = []
+
+    def run(cmd, env):
+        found.append(shutil.which(player, path=env["PATH"]))
+        subprocess.run([found[0], "rtsp://127.0.0.1:1/x"])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(core, "_run", run)
+    core.remote_subtitle_lang("http://public.test/v", proxy="http://127.0.0.1:9")
+    assert found[0] and not rtmpdump.exists()
+
+
+# --- a config that does not go with the check -------------------------------
+
+@pytest.fixture
+def earlier(tmp_path):
+    """The analysis from last time in the folder that the next one goes to."""
+    manifest = tmp_path / "out" / "MANIFEST.txt"
+    manifest.parent.mkdir()
+    manifest.write_text("the analysis from last time", encoding="utf-8")
+    yield manifest
+    assert manifest.exists()
+
+
+CONFIG_REFUSED = "Refused: the yt-dlp config on this machine does not go with the check"
+
+
+@pytest.mark.parametrize("past,config", [
+    ("proxy", "--proxy http://{}\n--"),   # which is asked for any address then, and nobody has looked at it
+    ("ffmpeg", "--retries 3\n--"),
+    ("curl", "--downloader curl\n--downloader-args \"curl:--noproxy '*'\"\n--"),
+])
+def test_config_that_ends_the_options(net, public, internal, ytdlp_config, tmp_path, monkeypatch, earlier,
+                                      past, config):
+    """yt-dlp takes everything after a -- for a URL, and what crv tells it comes later."""
+    _need_ytdlp()
+    if past != "proxy" and not shutil.which(past):
+        pytest.skip(f"{past} not installed")
+    monkeypatch.chdir(tmp_path)   # that is where it puts the video then
+    private = f"127.0.0.1:{internal.port}"
+    ytdlp_config(config.format(private))
+    public.pages = {"/ffmpeg": _playlist(f"httpproxy://{private}/0.ts", tags=[FOR_FFMPEG]), "/key": _reply(b"k" * 16),
+                    "/curl": _reply("<html><head><title>t</title></head><body>"
+                                    f'<video src="http://{private}/v.mp4"></video></body></html>')}
+    refusal = _assert_refused(f"http://public.test/{past}", earlier.parent, internal, overwrite=True)
+    assert str(refusal).startswith(CONFIG_REFUSED)
+
+
+def test_config_that_opens_files(net, public, internal, ytdlp_config, clip, tmp_path, earlier):
+    """A public page can then name one on this machine, and the frames show what is in it."""
+    _need_ytdlp()
+    ytdlp_config("--enable-file-urls")
+    public.pages = {"/v": _reply("<html><head><title>t</title></head><body>"
+                                 f'<video src="{(tmp_path / "clip.mp4").as_uri()}"></video></body></html>')}
+    refusal = _assert_refused("http://public.test/v", earlier.parent, internal, overwrite=True)
+    assert str(refusal).startswith(CONFIG_REFUSED)
+
+
+def test_config_that_names_a_proxy_in_a_header(net, public, internal, ytdlp_config, tmp_path, earlier):
+    """yt-dlp uses this one among its own parts. It counts more than --proxy and does not get sent."""
+    _need_ytdlp()
+    ytdlp_config(f"--add-headers 'Ytdl-Request-Proxy: http://127.0.0.1:{internal.port}'")
+    refusal = _assert_refused("http://public.test/v", earlier.parent, internal, overwrite=True)
+    assert str(refusal).startswith(CONFIG_REFUSED)
+
+
+@pytest.fixture
+def installed_apart(net, tmp_path, monkeypatch):
+    """Puts a yt-dlp on PATH that has a Python of its own, as from Homebrew or pipx. Call it with the text
+    of a yt-dlp.conf in the folder its package is in. It reads that one too, and crv cannot tell where it is."""
+    folder = tmp_path / "apart"
+    folder.mkdir()
+    try:
+        (folder / "yt_dlp").symlink_to(os.path.dirname(importlib.util.find_spec("yt_dlp").origin))
+    except OSError:
+        pytest.skip("no permission to make a link")
+    program = tmp_path / "bin" / "yt-dlp"
+    program.parent.mkdir()
+    program.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(folder)!r})\n"
+                       "import yt_dlp\nyt_dlp.main()\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
+    return lambda text: (folder / "yt-dlp.conf").write_text(text, encoding="utf-8")
+
+
+def test_config_that_only_yt_dlp_finds_is_not_read(net, public, internal, ytdlp_config, installed_apart, clip, tmp_path,
+                                                   stop_after_download):
+    """The one that crv finds counts as before."""
+    if os.name == "nt":
+        pytest.skip("a script cannot be a program there")
+    installed_apart("--enable-file-urls\n--user-agent apart")
+    ytdlp_config("--user-agent usual")
+    log = subprocess.run(["yt-dlp", "--verbose", "--list-impersonate-targets"], capture_output=True, text=True).stderr
+    assert "'--user-agent', 'apart'" in log   # by itself it does read it
+    page = '<html><head><title>t</title></head><body><video src="{}"></video></body></html>'
+    public.pages = {"/v": _reply(page.format((tmp_path / "clip.mp4").as_uri())),
+                    "/w": _reply(page.format("http://public.test/v.mp4")), "/v.mp4": _reply(VIDEO, "video/mp4")}
+    with pytest.raises(RuntimeError, match="file:// URLs are disabled"):
+        core.process("http://public.test/v", str(tmp_path / "out"), do_transcribe=False, block_private=True)
+    with pytest.raises(Downloaded):
+        core.process("http://public.test/w", str(tmp_path / "out-2"), do_transcribe=False, block_private=True)
+    assert all(b"User-Agent: usual" in request for request in public.requests)
+
+
+def test_config_that_gives_another_meaning_to_ignore_config(net, public, internal, ytdlp_config, installed_apart, clip,
+                                                            tmp_path, earlier):
+    """That option is what keeps yt-dlp from the config that only it finds."""
+    if os.name == "nt":
+        pytest.skip("a script cannot be a program there")
+    installed_apart("--enable-file-urls")
+    ytdlp_config("--alias ignore-config --no-playlist")
+    public.pages = {"/v": _reply("<html><head><title>t</title></head><body>"
+                                 f'<video src="{(tmp_path / "clip.mp4").as_uri()}"></video></body></html>')}
+    refusal = _assert_refused("http://public.test/v", earlier.parent, internal, overwrite=True)
+    assert str(refusal).startswith(CONFIG_REFUSED)
+
+
+@pytest.mark.parametrize("config", ["http://public.test/other.mp4", "--batch-file {}", "--load-info-json {}"])
+def test_config_that_names_another_video(net, public, internal, ytdlp_config, tmp_path, earlier, config):
+    """yt-dlp gives up on two of them at once, or crv gets the wrong one (--load-info-json)."""
+    _need_ytdlp()
+    named = tmp_path / "named.txt"
+    named.write_text(json.dumps({"id": "o", "title": "o", "url": "http://public.test/other.mp4", "ext": "mp4",
+                                 "extractor": "generic", "extractor_key": "Generic"})
+                     if "json" in config else "http://public.test/other.mp4", encoding="utf-8")
+    ytdlp_config(config.format(shlex.quote(str(named))))
+    public.pages = {f"/{name}.mp4": _reply(VIDEO, "video/mp4") for name in ("v", "other")}
+    refusal = _assert_refused("http://public.test/v.mp4", earlier.parent, internal, overwrite=True)
+    assert str(refusal).startswith(CONFIG_REFUSED) and public.requests == []
+
+
+@pytest.mark.parametrize("config", ["ytdlp_config", "standalone_config"])
+def test_the_rest_of_the_config_still_counts(net, public, tmp_path, stop_after_download, request, config):
+    """The login that many sites want is usually there. What crv has an option of its own for is
+    overridden and no reason to refuse."""
+    _need_ytdlp()
+    jar = tmp_path / "cookies.txt"
+    jar.write_text("# Netscape HTTP Cookie File\npublic.test\tFALSE\t/\tFALSE\t0\tsession\tfrom-config\n",
+                   encoding="utf-8")
+    request.getfixturevalue(config)(
+        f"--cookies {shlex.quote(str(jar))}\n--user-agent from-config  # and a comment\n"
+        "--downloader curl\n--downloader http,m3u8:aria2c\n--downloader-args 'aria2c:-x 8'\n--check-formats\n"
+        "--source-address ::1\n--geo-verification-proxy http://127.0.0.1:1\n-f 'bv*+ba/b'\n-S res:720\n--no-playlist\n"
+        "--js-runtimes node\n--extractor-args 'youtube:player_client=default'\n--retries 3")
+    public.pages = {"/v.mp4": _reply(VIDEO, "video/mp4")}
+    with pytest.raises(Downloaded):
+        core.process("http://public.test/v.mp4", str(tmp_path / "out"), do_transcribe=False, block_private=True)
+    assert public.requests
+    for request in public.requests:
+        assert b"session=from-config" in request and b"User-Agent: from-config" in request
+
+
+# --- the same from a caller of process() ------------------------------------
+
+@pytest.mark.parametrize("executable", [True, False])
+@pytest.mark.parametrize("past,options", [
+    ("proxy", ["-o", "%(id)s.%(ext)s", "--proxy", "http://{}", "--"]),   # crv's own -o is for one video only
+    ("proxy", ["--add-headers", "Ytdl-Request-Proxy: http://{}"]),
+    ("ffmpeg", ["-o", "%(id)s.%(ext)s", "--"]),
+    ("file", ["--enable-file-urls"]),
+])
+def test_ytdlp_args_that_do_not_go_with_the_check(net, public, internal, clip, tmp_path, monkeypatch, earlier,
+                                                  stop_after_download, past, options, executable):
+    """They can do the same as a config, and count without the executable too."""
+    have = core._have
+    monkeypatch.setattr(core, "_have", lambda tool: have(tool) and (executable or tool != "yt-dlp"))
+    monkeypatch.chdir(tmp_path)   # that is where the videos go then
+    private = f"127.0.0.1:{internal.port}"
+    public.pages = {"/ffmpeg": _playlist(f"httpproxy://{private}/0.ts", tags=[FOR_FFMPEG]), "/key": _reply(b"k" * 16),
+                    "/file": _reply("<html><head><title>t</title></head><body>"
+                                    f'<video src="{(tmp_path / "clip.mp4").as_uri()}"></video></body></html>')}
+    with pytest.raises((ValueError, RuntimeError, netguard.Refused)) as failure:
+        core.process(f"http://public.test/{past}", str(earlier.parent), do_transcribe=False, overwrite=True,
+                     block_private=True, ytdlp_args=[option.format(private) for option in options])
+    assert internal.requests == []
+    assert str(failure.value).startswith("ytdlp_args does not go with block_private=True, ")
+
+
+def test_the_other_ytdlp_args_still_count(net, public, tmp_path, stop_after_download, ytdlp):
+    """What crv has an option of its own for is overridden here as well."""
+    public.pages = {"/v.mp4": _reply(VIDEO, "video/mp4")}
+    with pytest.raises(Downloaded):
+        core.process("http://public.test/v.mp4", str(tmp_path / "out"), do_transcribe=False, block_private=True,
+                     ytdlp_args=["--user-agent", "from-the-caller", "--downloader", "curl", "--check-formats",
+                                 "--proxy", "http://192.0.2.1:1", "-S", "res:720"])
+    assert public.requests and all(b"User-Agent: from-the-caller" in request for request in public.requests)
+
+
+@pytest.mark.parametrize("option", ["--no-config", "--ignore-conf", "--config-locations={}"])
+def test_a_caller_that_does_not_want_the_config(net, public, ytdlp_config, tmp_path, stop_after_download, option):
+    """crv names the config files to yt-dlp, and would then read them for this caller too."""
+    _need_ytdlp()
+    ytdlp_config("--user-agent from-config\n--enable-file-urls")
+    (tmp_path / "own.conf").write_text("--ignore-config\n--referer http://from-the-caller.test/", encoding="utf-8")
+    public.pages = {"/v.mp4": _reply(VIDEO, "video/mp4")}
+    with pytest.raises(Downloaded):
+        core.process("http://public.test/v.mp4", str(tmp_path / "out"), do_transcribe=False, block_private=True,
+                     ytdlp_args=[option.format(tmp_path / "own.conf")])
+    assert public.requests and not any(b"from-config" in request for request in public.requests)
+    assert all((b"from-the-caller.test" in request) == ("{}" in option) for request in public.requests)
 
 
 # --- the share-page fallback, which does not go through yt-dlp --------------
@@ -388,11 +797,46 @@ def test_public_video_downloads(net, public, tmp_path, stop_after_download, prox
     assert len(proxies) == 1 and proxies[0].refused is None
 
 
-def test_public_video_is_watched_from_end_to_end(net, public, clip, tmp_path):
+@pytest.mark.parametrize("executable", [True, False])
+def test_public_video_is_watched_from_end_to_end(net, public, clip, tmp_path, monkeypatch, executable):
+    have = core._have
+    monkeypatch.setattr(core, "_have", lambda tool: have(tool) and (executable or tool != "yt-dlp"))
     public.pages = {"/v.mp4": _reply(clip, "video/mp4")}
     result = core.process("http://public.test/v.mp4", str(tmp_path / "out"), do_transcribe=False,
                           block_private=True)
     assert result.duration == 2 and result.frame_count
+
+
+@pytest.mark.parametrize("executable", [True, False])
+@pytest.mark.parametrize("kind", ["hls", "encrypted hls", "dash"])
+def test_public_stream_is_watched_from_end_to_end(net, public, tmp_path, monkeypatch, proxies, kind, executable):
+    """The ordinary kinds, which yt-dlp downloads and decrypts without ffmpeg."""
+    _need_ffmpeg()
+    site = tmp_path / "site"
+    site.mkdir()
+    if kind == "dash":
+        output, options = "v.mpd", ["-f", "dash", "-seg_duration", "1"]
+    else:
+        output, options = "v.m3u8", ["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod",
+                                     "-master_pl_name", "master.m3u8"]
+    if kind == "encrypted hls":
+        (site / "key").write_bytes(b"k" * 16)
+        (tmp_path / "key-info").write_text(f"key\n{site / 'key'}\n", encoding="utf-8")
+        options += ["-hls_key_info_file", str(tmp_path / "key-info")]
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=5",
+                    "-f", "lavfi", "-i", "sine=duration=2", "-pix_fmt", "yuv420p", "-g", "5", *options, output],
+                   check=True, cwd=site)
+    kinds = {".m3u8": HLS, ".mpd": "application/dash+xml"}
+    public.pages = {f"/{path.name}": _reply(path.read_bytes(), kinds.get(path.suffix, "application/octet-stream"))
+                    for path in site.iterdir()}
+    have = core._have
+    monkeypatch.setattr(core, "_have", lambda tool: have(tool) and (executable or tool != "yt-dlp"))
+    result = core.process(f"http://public.test/{'v.mpd' if kind == 'dash' else 'master.m3u8'}", str(tmp_path / "out"),
+                          do_transcribe=False, block_private=True)
+    assert result.duration == 2 and result.frame_count
+    assert proxies[0].refused is None
+    segments = [_path(request) for request in public.requests if ".m3u8" not in _path(request)]
+    assert len(segments) >= 2 and ("/key" in segments) == (kind == "encrypted hls")
 
 
 def test_a_refused_extra_does_not_spoil_a_finished_download(net, public, internal, tmp_path,
@@ -411,8 +855,9 @@ def test_a_failed_download_keeps_its_own_reason(net, public, tmp_path):
         core.process("http://public.test/v", str(tmp_path / "out"), do_transcribe=False, block_private=True)
 
 
-def test_every_attempt_goes_to_the_proxy_whatever_the_options_say(net, tmp_path, monkeypatch):
-    """The proxy comes last, behind the caller's own arguments and the cookie retries."""
+def test_every_attempt_goes_to_the_proxy_whatever_the_options_say(net, tmp_path, monkeypatch, ytdlp):
+    """The proxy comes last, behind the caller's own arguments and the cookie retries. And no
+    attempt lets yt-dlp try formats out."""
     commands = []
 
     def run(cmd, env=None):
@@ -433,6 +878,7 @@ def test_every_attempt_goes_to_the_proxy_whatever_the_options_say(net, tmp_path,
     assert len(commands) == 4
     assert all(cmd[-4:] == ["--proxy", "http://127.0.0.1:9", "--geo-verification-proxy", "http://127.0.0.1:9"]
                for cmd in commands)
+    assert all("--no-check-formats" in cmd for cmd in commands)
 
 
 @pytest.mark.parametrize("option", ["--force-ipv6", "--source-address ::1"])
@@ -446,26 +892,15 @@ def test_the_yt_dlp_config_cannot_cut_off_the_proxy(net, public, ytdlp_config, t
                      block_private=True)
 
 
-def test_requests_for_geo_verification_are_covered(net, public, internal, ytdlp_config, tmp_path, monkeypatch,
+def test_requests_for_geo_verification_are_covered(net, public, internal, ytdlp_config, site, tmp_path,
                                                    stop_after_download):
     """For these yt-dlp has a proxy setting of its own, which beats --proxy."""
-    plugin = tmp_path / "plugins" / "yt_dlp_plugins" / "extractor" / "crvtest.py"
-    plugin.parent.mkdir(parents=True)
-    plugin.write_text("""
-from yt_dlp.extractor.common import InfoExtractor
-
-class CrvTestIE(InfoExtractor):
-    _VALID_URL = r"http://public\\.test/geo"
-
-    def _real_extract(self, url):
-        self._download_webpage("http://public.test/verify", "v", headers=self.geo_verification_headers())
-        return {"id": "v", "title": "v", "url": "http://public.test/v.mp4", "ext": "mp4"}
-""", encoding="utf-8")
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "plugins"))
+    site("self._download_webpage('http://public.test/verify', 'v', headers=self.geo_verification_headers())",
+         "return {'id': 'v', 'title': 'v', 'url': 'http://public.test/v.mp4', 'ext': 'mp4'}")
     ytdlp_config(f"--geo-verification-proxy http://127.0.0.1:{internal.port}")
     public.pages = {"/verify": _reply("fine"), "/v.mp4": _reply(VIDEO, "video/mp4")}
     with pytest.raises(Downloaded):
-        core.process("http://public.test/geo", str(tmp_path / "out"), do_transcribe=False, block_private=True)
+        core.process("http://public.test/site", str(tmp_path / "out"), do_transcribe=False, block_private=True)
     assert "/verify" in [_path(request) for request in public.requests]
     assert internal.requests == []
 
@@ -545,8 +980,9 @@ def standalone_config(net, tmp_path, monkeypatch):
     build.write_text("import yt_dlp.update\n"
                      "yt_dlp.update._get_variant_and_executable_path = lambda: ('exe', __file__)\n"
                      "yt_dlp.main()\n", encoding="utf-8")
-    program = folder / "yt-dlp"
-    program.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, str(build)])} "$@"\n', encoding="utf-8")
+    program = folder / "yt-dlp"   # and it has the size of one
+    program.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, str(build)])} "$@"\n' + "#" * 3_000_000,
+                       encoding="utf-8")
     program.chmod(0o755)
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
     return lambda text: (folder / "yt-dlp.conf").write_text(text, encoding="utf-8")
@@ -714,6 +1150,27 @@ def test_watch_video_answers_that_the_proxy_does_not_work(server, net, internal,
         "through one. Use an http:// proxy instead, or, to turn the check off, set "
         "CRV_MCP_ALLOW_PRIVATE_IPS=1 in the MCP server's environment."]
     assert internal.requests == net.dialled == []
+
+
+def test_watch_video_answers_that_it_cannot_check_a_live_stream(server, public):
+    _need_ffmpeg()
+    public.pages = _live("low.m3u8")
+    parts = _watch(server, "http://public.test/v.m3u8")
+    assert [part.text for part in parts] == [
+        "Refused: yt-dlp leaves this download to ffmpeg, as it does with live streams, RTMP, YouTube clips and "
+        "--download-sections in its config, and crv cannot check where ffmpeg connects. To turn the check off, "
+        "set CRV_MCP_ALLOW_PRIVATE_IPS=1 in the MCP server's environment."]
+
+
+def test_watch_video_answers_that_the_config_does_not_go_with_the_check(server, public, ytdlp_config):
+    _need_ytdlp()
+    ytdlp_config("--enable-file-urls")
+    parts = _watch(server, "http://public.test/v")
+    assert [part.text for part in parts] == [
+        "Refused: the yt-dlp config on this machine does not go with the check, most likely because of "
+        "--enable-file-urls, --batch-file, --load-info-json, a URL or a -- on its own in it. Take that out, or, "
+        "to turn the check off, set CRV_MCP_ALLOW_PRIVATE_IPS=1 in the MCP server's environment."]
+    assert public.requests == []
 
 
 def test_watch_video_with_the_switch_downloads_from_a_private_address(server, monkeypatch, proxies,
@@ -916,7 +1373,7 @@ COOKIES = (". Use --cookies-from-browser or --cookies for the authentication. Se
     ("[youtube] 1: The page needs to be reloaded.", "The page needs to be reloaded"),
     ("[x] 1: Unable to extract title" + REPORT, "Unable to extract"),
     # a run that had several
-    ("[x] 1: Video unavailable\nERROR: [x] 1: Video unavailable\nERROR: ffmpeg exited with code 183\n"
+    ("[x] 1: Video unavailable\nERROR: [x] 1: Video unavailable\nERROR: Postprocessing: Conversion failed!\n"
      "ERROR: \n[download] Got error: HTTP Error 503: Service Unavailable",
      "Video unavailable\nHTTP Error 503: Service Unavailable"),
 ])
@@ -941,7 +1398,7 @@ def test_the_same_with_colors(told):
     "ModuleNotFoundError: No module named 'yt_dlp'",
     "ERROR: unable to open for writing: [Errno 13] Permission denied: '/x/source.mp4.part'",
     "ERROR: unable to write data: [Errno 28] No space left on device",
-    "ERROR: ffmpeg exited with code 183",
+    "ERROR: Postprocessing: Conversion failed!",
     # its network
     "ERROR: [generic] v: Unable to download webpage: HTTP Error 407: Proxy Authentication Required",
     "ERROR: [generic] v: Unable to download webpage: HTTP Error 502: [Errno 61] Connection refused",
@@ -949,7 +1406,7 @@ def test_the_same_with_colors(told):
     "ERROR: \n[download] Got error: HTTPSConnectionPool(host='cdn.test', port=443): Read timed out. "
     "(read timeout=20.0). Giving up after 10 retries",
     # only the errors count, and only what is known word for word
-    "ERROR: ffmpeg exited with code 183\nWARNING: [x] 1: Video unavailable",
+    "ERROR: Postprocessing: Conversion failed!\nWARNING: [x] 1: Video unavailable",
     "[debug] The site answered HTTP Error 404: Not Found",
     "ERROR: [x] 1: HTTP Error 4041",
     "ERROR: [x] 1: alice said: come back later",
@@ -1095,7 +1552,7 @@ OTHER_FAILURES = [
     "or a proxy server (with --proxy) to workaround.",
     "unable to open for writing: [Errno 13] Permission denied: '/x/source.mp4.part'",
     "unable to write data: [Errno 28] No space left on device",
-    "ffmpeg exited with code 183",
+    "Postprocessing: Conversion failed!",
 ]
 
 
@@ -1113,11 +1570,44 @@ def test_the_switch_is_named_when_the_check_may_be_in_the_way(told, monkeypatch,
     assert text.count("CRV_MCP_ALLOW_PRIVATE_IPS") <= 1
 
 
+def test_without_the_check_ffmpeg_fails_for_a_reason_of_its_own(told, monkeypatch):
+    """With it, that ffmpeg was asked at all is the reason."""
+    monkeypatch.setenv("CRV_MCP_ALLOW_PRIVATE_IPS", "1")
+    assert _reason(told("ERROR: ffmpeg exited with code 183")) is None
+
+
 def test_whoever_runs_the_server_gets_the_complete_message(told, capfd):
     said = "ERROR: unable to open for writing: [Errno 13] Permission denied: '/x/source.mp4.part'"
     told(said)
     out, err = capfd.readouterr()
     assert said in err and out == ""   # stdout is where the server talks to its client
+
+
+def test_the_reason_is_in_the_log_while_another_call_reads_the_yt_dlp_config(server, monkeypatch, capfd):
+    """That one has replaced sys.stderr for all threads, and drops what it gets there."""
+    from yt_dlp.options import parseOpts
+    reading = threading.Event()
+
+    def parse_opts(*args, **kwargs):
+        if threading.current_thread() is other:
+            reading.set()
+            time.sleep(0.5)   # long enough for the failing call, if it does not wait for its turn
+        return parseOpts(*args, **kwargs)
+
+    def run(cmd, env=None):
+        if "--version" in cmd:   # the last command before the reason is printed
+            other.start()
+            assert reading.wait(5)
+        return subprocess.CompletedProcess(cmd, 1, "", "ERROR: unable to write data: No space left on device")
+
+    other = threading.Thread(target=netguard.yt_dlp_config_proxy)
+    monkeypatch.setattr("yt_dlp.options.parseOpts", parse_opts)
+    monkeypatch.setattr(core, "_have", lambda tool: True)
+    monkeypatch.setattr(core, "_run", run)
+    with pytest.raises(server.ToolError, match="The full reason is in the log"):
+        server.watch_video("http://public.test/v.mp4", transcribe=False)
+    other.join(5)
+    assert "No space left on device" in capfd.readouterr().err
 
 
 def test_a_download_that_yt_dlp_says_nothing_about(told):
@@ -1133,6 +1623,6 @@ def test_other_errors_stay_what_they_are(server, monkeypatch):
 def test_the_tool_description_names_the_switch(server):
     tools = asyncio.run(server.mcp_app.list_tools())
     description = next(tool.description for tool in tools if tool.name == "watch_video")
-    assert ("By default http and https URLs that lead to this machine or a private network are refused. "
+    assert ("By default downloads from hosts with a loopback or private network address are refused. "
             "Whoever runs the server can allow them with CRV_MCP_ALLOW_PRIVATE_IPS=1."
             ) in " ".join(description.split())

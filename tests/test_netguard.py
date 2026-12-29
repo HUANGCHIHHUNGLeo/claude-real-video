@@ -5,14 +5,15 @@ Nothing here leaves the machine: a table answers instead of DNS, and every
 """
 import contextlib
 import ipaddress
+import shlex
 import shutil
 import socket
 import socketserver
-import subprocess
 import sys
 import threading
 import time
 import urllib.request
+import zipfile
 
 import pytest
 # Not used here, but imported before the first test: up to 2026.10.21, the last version for Python 3.10,
@@ -72,6 +73,7 @@ class Listener:
                 seen = bytearray()
                 requests.append(seen)
                 with contextlib.suppress(OSError):
+                    self.request.settimeout(5)   # a client that speaks something else may wait for ever
                     while b"\r\n\r\n" not in seen:
                         data = self.request.recv(65536)
                         if not data:
@@ -285,6 +287,7 @@ def test_proxy_already_configured_on_this_machine(monkeypatch, ytdlp_config, fou
     ("--proxy //user:pw@p:8080", "http://user:pw@p:8080"),
     ("--proxy ''", None),
     ("--username someone\n--proxy http://p:8080", "http://p:8080"),   # must not ask for the password
+    ("--proxy http://p:8080\n--", "http://p:8080"),
 ])
 def test_proxy_in_the_yt_dlp_config(monkeypatch, ytdlp_config, capfd, content, expected):
     monkeypatch.setattr(urllib.request, "getproxies", dict)
@@ -314,106 +317,159 @@ def test_reading_the_yt_dlp_config_repeats_no_login(monkeypatch, ytdlp_config, c
     assert capfd.readouterr() == ("", "")
 
 
-class Program:
-    """Stands in for the yt-dlp executable. `asked` grows with every run, and `names` is what
-    its log then calls the proxy map."""
-
-    def __init__(self, folder):
-        self.path, self.asked, self.names = folder / "yt-dlp", [], {}
-        self.path.write_text("", encoding="utf-8")
-
-    def run(self, command, **options):
-        assert options["stdin"] == subprocess.DEVNULL   # ours is where the MCP client talks to the server
-        assert options["timeout"] and "--no-update" in command
-        self.asked.append(command[0])
-        if isinstance(self.names, Exception):
-            raise self.names
-        return subprocess.CompletedProcess(command, 0, "", (
-            f"[debug] Command-line config: ['--verbose']\n[debug] Proxy map: {self.names}\n[debug] more\n"))
-
-
-@pytest.fixture
-def program(monkeypatch, tmp_path):
-    (tmp_path / "programs").mkdir()
-    found = Program(tmp_path / "programs")
-    monkeypatch.setattr(shutil, "which", lambda name: str(found.path))
-    monkeypatch.setattr(subprocess, "run", found.run)
-    monkeypatch.setattr(urllib.request, "getproxies", dict)
-    return found
-
-
-def test_yt_dlp_is_not_asked_without_need(program, ytdlp_config):
+def test_threads_that_read_the_yt_dlp_config_at_once_leave_the_streams_alone(monkeypatch, ytdlp_config):
+    """The MCP SDK runs each call of a tool in a thread of its own, but sys.stdout and sys.stderr are for all
+    of them. The second thread comes in while the first one is reading, and leaves after it. Without a lock it
+    would put back what the first one had put there, and the log of the server would go nowhere from then on."""
+    from yt_dlp.options import parseOpts
     ytdlp_config("--proxy http://p:8080")
-    assert netguard.upstream_proxy(True) == "http://p:8080"
-    assert program.asked == []
+    stdout, stderr, answers = sys.stdout, sys.stderr, []
+    monkeypatch.setattr(sys, "stdout", stdout)   # puts them back for the next test if this one fails
+    monkeypatch.setattr(sys, "stderr", stderr)
+    second_is_in = threading.Event()
+
+    def parse_opts(*args, **kwargs):
+        if threading.current_thread() is first:
+            second.start()
+            second_is_in.wait(0.5)   # in vain when it has to wait for its turn
+        else:
+            second_is_in.set()
+            first.join(5)
+        return parseOpts(*args, **kwargs)
+
+    monkeypatch.setattr("yt_dlp.options.parseOpts", parse_opts)
+    first, second = (threading.Thread(target=lambda: answers.append(netguard.yt_dlp_config_proxy())) for _ in "12")
+    first.start()
+    first.join(5)
+    second.join(5)
+    assert answers == ["http://p:8080"] * 2
+    assert sys.stdout is stdout
+    assert sys.stderr is stderr
 
 
-@pytest.mark.parametrize("beside", ["the program", "a link to it", "the file behind a link"])
-def test_yt_dlp_is_asked_when_a_config_lies_beside_it(program, ytdlp_config, tmp_path, beside):
-    """A standalone yt-dlp reads that one first, and nobody else does."""
-    folder = program.path.parent
-    if beside != "the program":
-        (tmp_path / "elsewhere").mkdir()
-        target = program.path.rename(tmp_path / "elsewhere" / "yt-dlp")
-        try:
-            program.path.symlink_to(target)
-        except OSError:
-            pytest.skip("no permission to make a link")
-        if beside == "the file behind a link":
-            folder = target.parent
-    (folder / "yt-dlp.conf").write_text("", encoding="utf-8")
-    ytdlp_config("--proxy http://another:1")
-    program.names = {"all": "http://p:8080"}
-    assert netguard.upstream_proxy(True) == "http://p:8080"
+@pytest.mark.parametrize("kind,expected", [("executable", "http://file:1"), ("zip", "http://link:1"),
+                                           ("launcher", "http://usual:1")])
+def test_config_beside_yt_dlp(monkeypatch, ytdlp_config, tmp_path, kind, expected):
+    """A standalone build reads that one as well, and it counts more than the usual one. pip and Homebrew
+    install a launcher instead, and beside that yt-dlp does not look."""
+    program, link = tmp_path / "file" / "yt-dlp", tmp_path / "link" / "yt-dlp"
+    for folder in (program.parent, link.parent):
+        folder.mkdir()
+        (folder / "yt-dlp.conf").write_text("--config-locations more.conf", encoding="utf-8")   # also beside it
+        (folder / "more.conf").write_text(f"--proxy http://{folder.name}:1", encoding="utf-8")
+    if kind == "zip":
+        with zipfile.ZipFile(program, "w") as file:
+            file.writestr("__main__.py", "#" * 3_000_000)
+    else:
+        program.write_bytes(b"\0" * (180_000 if kind == "launcher" else 3_000_000))
+    try:
+        link.symlink_to(program)
+    except OSError:
+        pytest.skip("no permission to make a link")
+    monkeypatch.setattr(shutil, "which", lambda name: str(link))
+    monkeypatch.setattr(urllib.request, "getproxies", dict)
+    ytdlp_config("--proxy http://usual:1")
+    assert netguard.upstream_proxy(True) == expected
     assert netguard.upstream_proxy(False) is None   # a download that does not go through this program
-    assert program.asked == ["yt-dlp"]
 
 
 @pytest.mark.parametrize("content", [
-    "--no-such-option\n--proxy http://another:1", "--proxy 'http://another:1", "--proxy http://another:1\n--version",
+    "--no-such-option\n--proxy http://user:secret@p:8080", "--proxy 'http://user:secret@p:8080",
+    "--proxy http://user:secret@p:8080\n--version", "--proxy",
 ])
-def test_yt_dlp_is_asked_when_its_config_cannot_be_read_here(program, ytdlp_config, capfd, content):
-    """The program may be a newer version, with options the package imported here does not know."""
+def test_a_yt_dlp_config_that_cannot_be_read_is_refused(ytdlp_config, capfd, content):
+    """Taking it for an empty one would mean connecting directly."""
     ytdlp_config(content)
-    program.names = {"all": "http://p:8080"}
-    assert netguard.upstream_proxy(True) == "http://p:8080"
-    assert capfd.readouterr() == ("", "")
-
-
-def test_yt_dlp_is_asked_when_its_package_cannot_be_imported(program, ytdlp_config, monkeypatch):
-    for name in [n for n in sys.modules if n.partition(".")[0] == "yt_dlp"]:
-        monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(sys.modules, "yt_dlp", None)
-    program.names = {"all": "http://p:8080"}
-    assert netguard.upstream_proxy(True) == "http://p:8080"
-
-
-@pytest.mark.parametrize("names,expected", [
-    ({}, None),
-    ({"no": "localhost", "http": "http://a:1", "https": "b:2"}, "http://b:2"),
-    ({"all": "//user:pw@p:8080"}, "http://user:pw@p:8080"),
-    ({"all": "__noproxy__"}, None),   # --proxy ''
-])
-def test_what_yt_dlp_answers(program, ytdlp_config, monkeypatch, names, expected):
-    """It has looked at the settings of the machine as well."""
-    monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://environment:1"})
-    ytdlp_config("--no-such-option")
-    program.names = names
-    assert netguard.upstream_proxy(True) == expected
-
-
-@pytest.mark.parametrize("names", [
-    "", "unknown", "{'all': x}", "{'all': <x>}", FileNotFoundError("yt-dlp"), subprocess.TimeoutExpired("yt-dlp", 60),
-])
-def test_without_an_answer_the_download_is_refused(program, ytdlp_config, names):
-    ytdlp_config("--no-such-option\n--proxy http://user:secret@p:8080")
-    program.names = names
     with pytest.raises(netguard.Refused) as refusal:
         netguard.upstream_proxy(True)
     assert str(refusal.value) == (
-        "Refused: crv cannot find out which proxy yt-dlp is configured to use on this machine. Update "
-        "yt-dlp and check its configuration, or, to turn the check off, set CRV_MCP_ALLOW_PRIVATE_IPS=1 "
-        "in the MCP server's environment.")
+        "Refused: crv cannot read the yt-dlp config on this machine. There may be a mistake in it, or an option "
+        "that is newer than the yt-dlp package crv was installed with. Fix that, or, to turn the check off, set "
+        "CRV_MCP_ALLOW_PRIVATE_IPS=1 in the MCP server's environment.")
+    assert capfd.readouterr() == ("", "")
+
+
+# What yt-dlp is told, and whether that goes with the check. A real download has options of its own against
+# most of these, which come later. The tests leave them out, as if one of them had stopped working.
+TOLD = [
+    ([], True),
+    (["--cookies", "c.txt", "--netrc", "-f", "b", "--downloader-args", "aria2c:-x 8",
+      "--downloader-args", "ffmpeg:-v 0"], True),
+    (["--alias", "small", "-S res:360", "--small"], True),
+    (["--alias", "open", "--enable-file-urls", "--open"], False),
+    (["--add-headers", "Referer: https://public.test/", "--add-headers", "Proxy-Test: Ytdl-Request-Proxy"], True),
+    (["--add-headers", "Ytdl-Request-Proxy: __noproxy__"], False),   # yt-dlp's own, and it beats --proxy
+    (["--add-headers", "ytdl-REQUEST-proxy: http://p:8080"], False),
+    (["--proxy", "http://p:8080"], False),
+    (["--geo-verification-proxy", "http://p:8080"], False),
+    (["--source-address", "192.0.2.1"], False),
+    (["--check-formats"], False),
+    (["--downloader", "curl"], False),
+    (["--downloader", "rtmp:native"], False),
+    (["--downloader-args", "ffmpeg_i1:-http_proxy http://p:8080"], False),
+    (["--enable-file-urls"], False),
+    (["--batch-file", "list.txt"], False),
+    (["--load-info-json", "v.json"], False),
+    (["https://another.test/"], False),
+]
+
+
+@pytest.mark.parametrize("options,goes", [
+    *TOLD, (["--alias", "ignore-config", "--no-playlist"], False)])   # makes yt-dlp look for more config files
+def test_what_a_config_may_not_change(ytdlp_config, options, goes):
+    ytdlp_config(shlex.join(options))
+    with contextlib.nullcontext() if goes else pytest.raises(netguard.Refused, match="does not go with the check"):
+        netguard.with_config(["https://public.test/v", "-o", "x"])
+
+
+@pytest.mark.parametrize("options,goes", [
+    *TOLD, (["--"], False), (["--proxy"], False), (["--no-such-option"], False),
+    (["--alias", "-o", "--enable-file-urls"], False)])   # an option that crv uses means another thing then
+def test_what_ytdlp_args_may_not_change(ytdlp_config, options, goes):
+    ytdlp_config("--no-such-option")   # not looked at here
+    url, last = "https://public.test/v", ["--retries", "3", "-o", "x"]
+    with contextlib.nullcontext() if goes else pytest.raises(ValueError, match="^ytdlp_args does not go with block_"):
+        netguard.check_ytdlp_args([url, *options, *last], [url, *last])
+
+
+def test_ytdlp_args_are_not_to_blame_when_yt_dlp_cannot_be_imported(monkeypatch):
+    for name in [n for n in sys.modules if n.partition(".")[0] == "yt_dlp"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "yt_dlp", None)
+    with pytest.raises(netguard.Refused):
+        netguard.check_ytdlp_args(["https://public.test/v"], ["https://public.test/v"])
+
+
+def test_yt_dlp_is_to_read_the_config_files_that_were_looked_at(monkeypatch, ytdlp_config, tmp_path):
+    """And no others. The one in the current directory comes before the usual one."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    ytdlp_config("--retries 3")
+    (tmp_path / "yt-dlp.conf").write_text("--retries 5", encoding="utf-8")
+    usual = str(tmp_path / "config" / "yt-dlp" / "config")
+    assert netguard.with_config(["https://public.test/v"]) == [
+        "--ignore-config", "--config-locations=yt-dlp.conf", f"--config-locations={usual}", "https://public.test/v"]
+
+
+def test_a_config_file_that_cannot_be_named_is_refused(monkeypatch, tmp_path):
+    """yt-dlp puts in variables where --config-locations has a $NAME, and then the file is not there."""
+    config = tmp_path / "a $CRV_TEST folder" / "yt-dlp" / "config"
+    config.parent.mkdir(parents=True)
+    config.write_text("--retries 3", encoding="utf-8")
+    monkeypatch.setenv("CRV_TEST", "different")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parents[1]))
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(netguard.Refused, match="crv cannot read the yt-dlp config on this machine"):
+        netguard.with_config(["https://public.test/v"])
+
+
+@pytest.mark.parametrize("content,goes", [("", True), ("--retries 3", False)])
+def test_a_yt_dlp_that_does_not_say_where_its_config_is(monkeypatch, ytdlp_config, content, goes):
+    """That comes from its log, which another version may write in another way. Better no download then
+    than one without the config."""
+    monkeypatch.setattr("yt_dlp.options.write_string", lambda text: None)
+    ytdlp_config(content)
+    with contextlib.nullcontext() if goes else pytest.raises(netguard.Refused, match="does not go with the check"):
+        netguard.with_config(["https://public.test/v"])
 
 
 @pytest.mark.parametrize("found,content", [

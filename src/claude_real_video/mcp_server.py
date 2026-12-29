@@ -168,7 +168,7 @@ def _why_it_failed(error: RuntimeError, source: str, checked: bool) -> str:
         errors = re.findall(r"(?m)^\S*ERROR:\S* *\n?(.+)", reason)
         # masked as well: a second net, in case one of the words above lets something through
         proxies = [proxy for name, proxy in urllib.request.getproxies().items() if name != "no"]
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(netguard.Refused):
             proxies.append(netguard.yt_dlp_config_proxy() or "")
         known = [". ".join(_masked(found[0], source, proxies) for found in _ABOUT_THE_VIDEO.finditer(line))
                  for line in errors]
@@ -197,8 +197,8 @@ def watch_video(
     transcription was disabled or it failed, with the reason. Use get_frames
     for more keyframes, read_video to revisit any moment in the original,
     or listen_audio to hear the soundtrack.
-    By default http and https URLs that lead to this machine or a private
-    network are refused. Whoever runs the server can allow them with
+    By default downloads from hosts with a loopback or private network
+    address are refused. Whoever runs the server can allow them with
     CRV_MCP_ALLOW_PRIVATE_IPS=1.
 
     Args:
@@ -256,7 +256,8 @@ def watch_video(
                 raise
             # The SDK passes on the text of a ToolError only: since 2.1 any other exception
             # is no more than "Error executing tool" for the client.
-            print(e, file=sys.stderr)
+            with netguard._STREAMS:   # else it may go to a stream that another call has put there
+                print(e, file=sys.stderr)
             raise ToolError(_why_it_failed(e, source, checked)) from e
         if prompt_key:
             prompt_file.write_text(prompt_key, encoding="ascii")

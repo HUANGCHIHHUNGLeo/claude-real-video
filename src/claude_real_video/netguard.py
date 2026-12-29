@@ -1,17 +1,17 @@
 """Refuse loopback and private destinations while a video is being downloaded.
 
 The MCP server fetches whatever URL its client hands it, and one download makes
-many requests: redirects, embedded players, playlist entries. The http(s) ones go
-through a small proxy that only exists while the download runs. It checks each of
-them at the point where the connection is opened, on the address it is about to go
-to. Other protocols, such as RTMP, do not pass through it.
+many requests: redirects, embedded players, playlist entries. They go through a
+small proxy that only exists while the download runs. It checks each of them at the
+point where the connection is opened, on the address it is about to go to. It speaks
+http(s) only, and what cannot pass through it, such as RTMP, is not downloaded
+(_checked_command in core.py).
 
-Standard library only, except that yt-dlp says which proxy its config names.
+Standard library only, except that yt-dlp says what is in its config.
 The CLI, crv-web and library calls run without any of this.
 """
 from __future__ import annotations
 
-import ast
 import base64
 import contextlib
 import io
@@ -22,10 +22,10 @@ import selectors
 import shutil
 import socket
 import socketserver
-import subprocess
 import threading
 import time
 import urllib.request
+import zipfile
 from urllib.parse import unquote, urlsplit
 
 ALLOW_ENV = "CRV_MCP_ALLOW_PRIVATE_IPS"
@@ -150,9 +150,10 @@ def upstream_proxy(reads_config: bool) -> str | None:
     reads_config, then the *_proxy variables and the system settings. GuardProxy only
     speaks plain HTTP to a proxy. A SOCKS or https:// one is Refused, because leaving it
     out would mean connecting directly from a machine whose owner decided against that,
-    and so is a config that nobody can read. A SOCKS proxy that only the system settings
+    and so is a config that cannot be read. A SOCKS proxy that only the system settings
     of a Mac name does not count ("socks" here): yt-dlp never uses that one."""
-    found = _yt_dlp_proxies() if reads_config else urllib.request.getproxies()
+    configured = yt_dlp_config_proxy() if reads_config else None
+    found = urllib.request.getproxies() if configured is None else {"all": configured}
     proxy = found.get("https") or found.get("http") or found.get("all")
     if not proxy or proxy == "__noproxy__":   # --proxy "" and yt-dlp's own word for the same
         return None
@@ -165,40 +166,91 @@ def upstream_proxy(reads_config: bool) -> str | None:
     return proxy
 
 
-def yt_dlp_config_proxy() -> str | None:
-    """--proxy from yt-dlp's config files, as yt-dlp itself reads them. Not with its
-    parse_options(), which takes the options of this process for its own, or skips the
-    config files, and may ask for a password. ValueError when they cannot be read."""
+# sys.stdout and sys.stderr are the same for all threads, and the MCP SDK runs each call of a
+# tool in one of its own. Two that replace them at once would not put the right ones back.
+_STREAMS = threading.Lock()
+
+
+def _parse(args: list[str], search: bool = False):
+    """The options and the URLs in args, and the log, as yt-dlp itself reads them. With search
+    it looks for its config files as well. Refused when it cannot read them. Not with its
+    parse_options(), which takes the options of this process for its own, or skips the config
+    files, and may ask for a password."""
+    log = io.StringIO()
     try:
         from yt_dlp.options import parseOpts
         # Some options make it print: --version to stdout, which belongs to the MCP client,
         # and --verbose to stderr, with the login of the proxy.
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return parseOpts([], ignore_config_files=False)[1].proxy
-    except (Exception, SystemExit) as e:
-        raise ValueError("yt-dlp's config cannot be read here") from e
+        with _STREAMS, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(log):
+            _, options, urls = parseOpts(args, ignore_config_files=not search)
+    except (Exception, SystemExit):   # refused, whatever it is. The message may quote a login
+        raise Refused("crv cannot read the yt-dlp config on this machine. There may be a mistake in it, or an "
+                      "option that is newer than the yt-dlp package crv was installed with. Fix that, or, to turn "
+                      "the check off,") from None
+    return options, urls, log.getvalue()
 
 
-def _yt_dlp_proxies() -> dict[str, str]:
-    """The proxies the yt-dlp executable goes by, those of the machine included. The package
-    imported here reads the same config files, with two exceptions: a standalone build has
-    one beside itself, and another version may know other options. Then the executable is
-    asked. Taking such a config for an empty one would mean connecting directly."""
-    program = shutil.which("yt-dlp") or ""
-    if not any(os.path.exists(os.path.join(os.path.dirname(path), "yt-dlp.conf"))
-               for path in (program, os.path.realpath(program))):
-        with contextlib.suppress(ValueError):
-            proxy = yt_dlp_config_proxy()
-            return urllib.request.getproxies() if proxy is None else {"all": proxy}
-    try:
-        # The first option makes it log them, the last one makes it stop after that
-        log = subprocess.run(["yt-dlp", "--verbose", "--no-update", "--list-impersonate-targets"],
-                             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                             errors="replace", timeout=60).stderr
-        return ast.literal_eval(re.search(r"(?m)^\[debug\] Proxy map: (\{.*\})", log)[1])
-    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError, SyntaxError):
-        raise Refused("crv cannot find out which proxy yt-dlp is configured to use on this machine. "
-                      "Update yt-dlp and check its configuration, or, to turn the check off,") from None
+def _beside_yt_dlp() -> list[str]:
+    """Options that name the config file beside a standalone yt-dlp. The package imported here finds
+    the others by itself."""
+    program = shutil.which("yt-dlp")
+    # What pip, uv and Homebrew install is a launcher of less than 200 KB, and yt-dlp does not look
+    # beside that. The smallest standalone build, the zip, has 3 MB.
+    if not program or os.path.getsize(program) < 1_000_000:
+        return []
+    # The zip goes by the path it was started with, the others by the one that links lead to
+    file = os.path.join(os.path.dirname(program if zipfile.is_zipfile(program) else os.path.realpath(program)),
+                        "yt-dlp.conf")
+    return [f"--config-locations={file}"] if os.path.exists(file) else []
+
+
+def yt_dlp_config_proxy() -> str | None:
+    """--proxy from yt-dlp's config files."""
+    return _parse(_beside_yt_dlp(), search=True)[0].proxy
+
+
+def _outcome(args: list[str]) -> tuple:
+    """What a command line for yt-dlp comes to, as far as the check goes."""
+    options, urls, _ = _parse(args)
+    return (urls, options.ignoreconfig, options.batchfile, options.load_info_filename, options.enable_file_urls,
+            options.proxy, options.geo_verification_proxy, options.source_address, options.check_formats,
+            options.external_downloader, options.external_downloader_args.get("ffmpeg_i1"),
+            # yt-dlp does not send this header. It is another way to name a proxy, and beats --proxy.
+            "ytdl-request-proxy" in map(str.lower, options.headers))
+
+
+def with_config(args: list[str]) -> list[str]:
+    """args, a command line for yt-dlp, with the config files of the executable named in it, so that it
+    reads those that were looked at here and no others: with a Python of its own it would look in one
+    more place. Refused when they change what comes out of args. They can, although args count last:
+    a -- in a config file turns all of them into URLs, an --alias can give --ignore-config another
+    meaning, and nothing undoes --enable-file-urls."""
+    files = _beside_yt_dlp()
+    found, _, log = _parse([*files, "--verbose"], search=True)
+    files += [f"--config-locations={file}" for file in re.findall(r'(?m)^\[debug\] \w+ config "(.+?)": \[', log)]
+    # A log is no interface, so make sure that yt-dlp gets the same from the files that it names
+    named = vars(_parse([*files, "--verbose"])[0])
+    lost = {name for name, value in vars(found).items() if value != named.get(name)}
+    lost -= {"config_locations", "_triggered_aliases"}   # how it got to the files, and a counter
+    command = ["--ignore-config", *files, *args]
+    if lost or _outcome(command) != _outcome(["--ignore-config", *args]):
+        raise Refused("the yt-dlp config on this machine does not go with the check, most likely because of "
+                      "--enable-file-urls, --batch-file, --load-info-json, a URL or a -- on its own in it. "
+                      "Take that out, or, to turn the check off,")
+    return command
+
+
+def check_ytdlp_args(args: list[str], without: list[str]) -> None:
+    """ValueError when the ytdlp_args that a caller of process() put in args change what comes out of
+    the command line without them. They can do the same as a config, and with_config() does not notice,
+    because it looks for what the config changes in args."""
+    expected = _outcome(["--ignore-config", *without])
+    with contextlib.suppress(Refused):   # its words are about the config
+        if _outcome(["--ignore-config", *args]) == expected:
+            return
+    raise ValueError("ytdlp_args does not go with block_private=True, most likely because of --enable-file-urls, "
+                     "--batch-file, --load-info-json, a URL or a -- on its own in it, or an option that the yt-dlp "
+                     "package crv was installed with does not know")
 
 
 def child_env(proxy: str) -> dict[str, str]:
