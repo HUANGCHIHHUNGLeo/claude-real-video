@@ -24,6 +24,7 @@ import socket
 import socketserver
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from urllib.parse import unquote, urlsplit
@@ -269,6 +270,9 @@ class _EveryRequest(urllib.request.ProxyHandler):
         if type == "ftp":   # an http request from here on, so hand it to those handlers
             return self.parent.open(req, timeout=req.timeout)
         return None
+
+    def file_open(self, req):   # comes before the handler of urllib that would read it
+        raise urllib.error.URLError("a file on this machine is not downloaded")
 
 
 def opener(proxy: str) -> urllib.request.OpenerDirector:

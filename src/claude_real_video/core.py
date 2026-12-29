@@ -80,8 +80,9 @@ def _run_ytdlp(args: list[str], proxy: str | None = None, src: str = "") -> subp
     # for RTMPE:// in capitals, and up to 2026.06.09 mplayer or mpv for rtsp:// and mms://. So these
     # names have to stand for a program that does nothing.
     with tempfile.TemporaryDirectory() as folder:
+        nothing = os.path.abspath(shutil.which("false") or "/usr/bin/false")   # PATH can have relative folders
         for name in filter(shutil.which, ("rtmpdump", "mplayer", "mpv")):
-            os.symlink(shutil.which("false") or "/usr/bin/false", os.path.join(folder, name))
+            os.symlink(nothing, os.path.join(folder, name))
         return _run(cmd, env={**env, "PATH": os.pathsep.join([folder, env.get("PATH", os.defpath)])})
 
 

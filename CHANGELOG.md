@@ -3,8 +3,8 @@
 - **Security: closes gaps in the private address check of 2.1.1.** Update if you run
   `crv-mcp`. yt-dlp leaves some downloads to another program, for example live streams to
   ffmpeg. A page or a playlist could send that program to an address on this machine or in
-  your network, or have it read a video file on this machine. While the check is on, only
-  yt-dlp itself downloads now.
+  your network, or have it read a video file on this machine. While the check is on,
+  yt-dlp does not leave a download to another program.
 - Options in your yt-dlp config could lead around the check too. Some no longer apply, such
   as `--downloader`. And `watch_video` refuses to download when it cannot read your yt-dlp
   config, or when that has something in it that does not go with the check, such as

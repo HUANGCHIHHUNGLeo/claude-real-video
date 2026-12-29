@@ -7,6 +7,7 @@ that another program makes: "refused" always means that it saw none.
 """
 import asyncio
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -501,6 +502,25 @@ def test_older_versions_do_not_get_to_a_player_either(net, rtmpdump, monkeypatch
     assert found[0] and not rtmpdump.exists()
 
 
+def test_path_with_a_relative_folder(net, rtmpdump, monkeypatch):
+    """What stands in for rtmpdump is a link, and the link is in another folder."""
+    program = rtmpdump.with_name("false")
+    program.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.chdir(rtmpdump.parent)
+    monkeypatch.setenv("PATH", os.environ["PATH"].replace(str(rtmpdump.parent), ".", 1))
+    found = []
+
+    def run(cmd, env):
+        found.append(shutil.which("rtmpdump", path=env["PATH"]))
+        subprocess.run(["rtmpdump"], env=env)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(core, "_run", run)
+    core.remote_subtitle_lang("http://public.test/v", proxy="http://127.0.0.1:9")
+    assert os.path.isabs(found[0]) and not rtmpdump.exists()
+
+
 # --- a config that does not go with the check -------------------------------
 
 @pytest.fixture
@@ -721,6 +741,27 @@ def test_fallback_fetches_the_share_page_through_the_proxy(net, public, tmp_path
     with netguard.GuardProxy() as proxy:
         core._fetch_douyin_fallback("http://v.douyin.com/abc/", str(tmp_path / "v.mp4"), proxy=proxy.url)
     assert net.dialled == [(PUBLIC, 80), (PUBLIC, 80), (PUBLIC2, 443)]
+
+
+@pytest.mark.parametrize("scheme", ["file", "FILE"])
+def test_fallback_does_not_read_a_file_on_this_machine(tmp_path, monkeypatch, scheme):
+    private = tmp_path / "private.mp4"
+    private.write_bytes(bytes(200_000))
+    address = private.as_uri().replace("file", scheme, 1)
+    page = f'<script>_ROUTER_DATA = {{"play_addr": {{"url_list": ["{address}"]}}}}</script>'
+    guarded = netguard.opener
+
+    class SharePage:
+        def __init__(self, proxy):
+            self.rest = guarded(proxy)
+
+        def open(self, req, timeout):
+            return io.BytesIO(page.encode()) if req.host == "www.iesdouyin.com" else self.rest.open(req, timeout=timeout)
+
+    monkeypatch.setattr(netguard, "opener", SharePage)
+    dest = tmp_path / "v.mp4"
+    assert not core._fetch_douyin_fallback("https://www.douyin.com/video/123", str(dest), proxy="http://127.0.0.1:9")
+    assert not dest.exists() or not dest.stat().st_size
 
 
 @pytest.mark.parametrize("in_config,in_environment,expected", [
