@@ -15,6 +15,9 @@ import time
 import urllib.request
 
 import pytest
+# Not used here, but imported before the first test: up to 2026.10.21, the last version for Python 3.10,
+# yt-dlp copies urllib.request.getproxies at that moment, and would keep for good what a test puts there.
+import yt_dlp  # noqa: F401
 
 from claude_real_video import netguard
 

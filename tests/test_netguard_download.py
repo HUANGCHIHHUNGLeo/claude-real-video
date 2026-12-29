@@ -512,6 +512,18 @@ def test_the_check_does_not_change_the_proxy(net, ytdlp_config, tmp_path, monkey
     assert used == [[expected], [expected]]
 
 
+def test_a_replaced_getproxies_does_not_stay_in_yt_dlp(net, tmp_path, monkeypatch):
+    """What `net` puts there ends with its test. A later download that runs yt-dlp in this process
+    has to find the real one again: see the import of yt_dlp in test_netguard."""
+    netguard.yt_dlp_config_proxy()   # uses yt-dlp, as a checked download does before anything else
+    monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
+    monkeypatch.setenv("PATH", str(tmp_path / "no-programs-here"))
+    with Listener(video) as proxy, Listener(video) as direct:
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy.port}")
+        core.fetch_video(f"http://127.0.0.1:{direct.port}/v.mp4", str(tmp_path))
+    assert proxy.requests and not direct.requests
+
+
 def test_plain_http_is_refused_behind_a_proxy_that_only_tunnels_https(net, public, tmp_path, monkeypatch, ytdlp):
     with Listener(lambda request, sock: _reply(status="403 Forbidden")) as proxy:
         monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": f"http://127.0.0.1:{proxy.port}"})
