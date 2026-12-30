@@ -1,4 +1,4 @@
-## 2.1.2 — 2026-12-29
+## 2.1.2 — 2026-12-30
 
 - **Security: closes gaps in the private address check of 2.1.1.** Update if you run
   `crv-mcp`. yt-dlp leaves some downloads to another program, for example live streams to
