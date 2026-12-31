@@ -978,6 +978,32 @@ def _has_subtitle_stream(video: str) -> bool:
 
 
 
+def _unroll_captions(raw: str) -> str:
+    """YouTube's auto-generated captions scroll: a line is spoken in one cue, shown
+    alone in a 10 ms cue, then shown again above the next line, so it is in the file
+    three times. Drop the first line of a cue when the cue before ended on it. Only
+    files with YouTube's timing tag per word are touched: in any other, a line
+    written twice was said twice."""
+    if not re.search(r"<[\d:.]+><c>", raw):
+        return raw
+    kept, last, first = [], None, False
+    for line in raw.splitlines():
+        text = re.sub(r"<[^>]+>", "", line).strip()
+        if "-->" in line:
+            first = True
+        elif text:
+            repeated = first and text == last
+            first, last = False, text
+            if repeated:
+                continue
+        elif line:
+            # " " is an empty row on screen, so what follows is new. Not kept:
+            # _parse_cues would take it for the end of the cue.
+            first = False
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
 def _parse_cues(raw: str) -> list[dict]:
     """Parse srt/vtt subtitle text into timestamped segments
     [{start, end, text}] — written next to transcript.txt as transcript.json."""
@@ -985,7 +1011,7 @@ def _parse_cues(raw: str) -> list[dict]:
     tre = re.compile(
         r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})\s*-->\s*"
         r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})")
-    for block in re.split(r"\n\s*\n", raw.replace("\r\n", "\n").strip()):
+    for block in re.split(r"\n\s*\n", _unroll_captions(raw).replace("\r\n", "\n").strip()):
         lines = [l for l in block.split("\n")
                  if l.strip() and not l.strip().startswith("WEBVTT")]
         ti = mm = None
@@ -1065,7 +1091,7 @@ def _subs_to_text(sub_path: str, out_txt: str) -> str | None:
         return None
     lines: list[str] = []
     seen_cue = False  # everything before the first timecode is file header
-    for ln in raw.splitlines():
+    for ln in _unroll_captions(raw).splitlines():
         s = ln.strip().lstrip("﻿").strip()  # drop BOM if present
         if "-->" in s:
             seen_cue = True
