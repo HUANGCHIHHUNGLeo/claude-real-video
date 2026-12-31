@@ -1,3 +1,12 @@
+## 2.1.3 — 2026-12-31
+
+- **YouTube auto captions no longer repeat** (#39, by @mateoma3008). When a video only
+  had auto-generated captions, every spoken line was in the transcript three times. Now
+  each line is there once, at the time it is spoken.
+- An analysis you already have keeps its old transcript. Run `crv` on the video again with
+  `--overwrite` to redo it.
+- The note about Pro at the end of a run shows the January discount code.
+
 ## 2.1.2 — 2026-12-30
 
 - **Security: closes gaps in the private address check of 2.1.1.** Update if you run
