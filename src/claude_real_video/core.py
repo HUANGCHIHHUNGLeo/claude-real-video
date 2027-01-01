@@ -978,6 +978,25 @@ def _has_subtitle_stream(video: str) -> bool:
 
 
 
+def _read_subs(path: str) -> str:
+    """A subtitle file's text. Not every one is UTF-8: Windows editors also save UTF-16
+    and the Western code page, and read as UTF-8 those lose every line or every accent
+    with no error."""
+    with open(path, "rb") as f:
+        data = f.read()
+    text = data.decode("utf-8", errors="ignore")
+    lost = len(data) - len(text.encode("utf-8"))
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="ignore")
+    # More bytes lost than characters read: not UTF-8 with some damage. Never four in a
+    # row: accents. The Chinese, Japanese, Korean, Greek and Cyrillic code pages have
+    # longer runs and are not guessed here.
+    elif (lost > sum(c > "\x7f" for c in text)
+          and not re.search(rb"[\x80-\xff]{4}", data)):
+        text = data.decode("cp1252", errors="ignore")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _unroll_captions(raw: str) -> str:
     """YouTube's auto-generated captions scroll: a line is spoken in one cue, shown
     alone in a 10 ms cue, then shown again above the next line, so it is in the file
@@ -1086,7 +1105,7 @@ def _subs_to_text(sub_path: str, out_txt: str) -> str | None:
     """Convert an .srt/.vtt subtitle file to plain text (drop indices,
     timecodes and styling tags). Returns out_txt on success."""
     try:
-        raw = open(sub_path, encoding="utf-8", errors="ignore").read()
+        raw = _read_subs(sub_path)
     except OSError:
         return None
     lines: list[str] = []
@@ -1134,7 +1153,7 @@ def existing_subtitles(src: str, video: str, out_dir: str,
             continue
         try:
             cues = _clip_cues(_parse_cues(
-                open(cand, encoding="utf-8", errors="ignore").read()), start, end)
+                _read_subs(cand)), start, end)
         except OSError:
             cues = []
         # Unwindowed runs keep the line-scraping path: it handles caption
@@ -1157,7 +1176,7 @@ def existing_subtitles(src: str, video: str, out_dir: str,
         if os.path.exists(raw):
             try:
                 cues = _clip_cues(_parse_cues(
-                    open(raw, encoding="utf-8", errors="ignore").read()), start, end)
+                    _read_subs(raw)), start, end)
             except OSError:
                 cues = []
             ok = (_cues_to_text(cues, dst) if (start is not None or end is not None)
@@ -1199,7 +1218,7 @@ def _subtitle_cue_times(src: str, video: str, out_dir: str) -> list[float]:
     if sub_path is None:
         return []
     try:
-        raw = open(sub_path, encoding="utf-8", errors="ignore").read()
+        raw = _read_subs(sub_path)
     except OSError:
         return []
     finally:
